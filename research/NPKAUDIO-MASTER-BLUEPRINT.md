@@ -102,6 +102,7 @@ npkaudio/
 ├── scripts/
 │   ├── build.sh                             # npkc --extra-picky=no-wildx + optional npkpw_drv builder
 │   ├── verify_seed.sh                       # Phase-0 seed -O0/-O2 parity + NIKOS SAFE gate
+│   ├── verify_nikos_all.sh                  # NIKOS & npkprove gate across all 12 ports
 │   └── run_headless_audio_ci.sh             # Deterministic offline render, FLAC RFC 9639 MD5, SRC SNR & RT-alloc audit
 ├── src/
 │   ├── contracts/
@@ -120,11 +121,16 @@ npkaudio/
 │   │   ├── flac_rfc9639.npk                 # PORT-AUD-10: Pure-Nitpick RFC 9639 FLAC lossless decoder (CRC-8/16, int64 LPC, 33-bit side-ch) & encoder
 │   │   └── ogg_opus.npk                     # PORT-AUD-11: Pure-Nitpick RFC 3533 Ogg + RFC 6716/7845 Opus decoder (pre_skip, Q7.8 gain, 80ms seek)
 │   └── engine/
+│       ├── retire_queue.npk                 # WP-AUD-03: Lock-free SpscRetireQueue janitor ring & pre-allocated voice arena
+│       ├── master_clock.npk                 # WP-AUD-04: MasterAudioClock, audible_pts_us() over AudioClockPage
+│       ├── mpris_hotplug.npk                # WP-AUD-24: npkbus MPRIS2 controls & sink hotplug
+│       ├── earcons.npk                      # WP-AUD-25: Accessibility & build/test earcon synthesizer
 │       └── audio_engine.npk                 # PORT-AUD-12: High-level AudioEngine, VoiceHandle, StreamingSource & MasterAudioClock (for npkvideo!)
 └── tests/
     ├── test_spsc_and_rt_noalloc.npk         # Proves wait-free SPSC ring conservation & zero heap calls across 1,000,000 quanta
     ├── test_alsa_ioctl_and_failover.npk     # Verifies LP64 ALSA struct sizes/offsets, CVE-2026-157456 audio_tstamp quarantine & PipeWire->ALSA live failover
     ├── test_flac_rfc9639_vectors.npk        # Bit-exact MD5 verification against RFC 9639 16/24/32-bit test vectors + corrupt Rice/LPC rejection
+    ├── test_codec_fuzz_quarantine.npk       # Malformed WAV/ADPCM, FLAC and Ogg/Opus corpus
     └── test_src_biquad_subnormals.npk       # Proves >96 dB 44.1<->48kHz SNR & 0% CPU spike across -200 dBFS exponential biquad decay!
 ```
 
@@ -152,36 +158,38 @@ npkaudio/
 - **Track E (`WP-AUD-23..25`) — High-Level `AudioEngine`, Streaming Disk/Memory Voices & `npkbus` Media/Portal Integration**
 - **Track F (`WP-AUD-26..28`) — NIKOS / `npkprove` Soundness Proofs, 2026 CVE Corpus & Offline Golden CI**
 
-| WP ID | Track | Work Package Title | Primary Deliverables | Prerequisites | Verification Gate |
-| :--- | :---: | :--- | :--- | :--- | :--- |
-| **`WP-AUD-01`** | A | Skeleton Init & `PORT-AUD-01` Audio Contracts | `nitpick.toml`, `src/contracts/audio_types.npk` (`SampleFormat`, `ChannelLayout`, `StreamConfig`, `AudioLimits`, `EAud*`) | Repo `ee13f39` | `AT-AUD-01` |
-| **`WP-AUD-02`** | A | Wait-Free `SpscPcmRing` & `SpscCmdRing` (`PORT-AUD-02`) | Power-of-two acquire/release SPSC sample & command rings (`spsc_query_counts`) with `0` locks/allocs | `WP-AUD-01` | `AT-AUD-02`, `AT-AUD-06` |
-| **`WP-AUD-03`** | A | Lock-Free `SpscRetireQueue` & Pre-Allocated Voice Arena | Non-RT janitor ring retiring finished sample buffers off the RT callback thread | `WP-AUD-02` | `AT-AUD-06` |
-| **`WP-AUD-04`** | A | Monotonic `AudioClockPage` & `audible_pts_us` Master Clock | Drift-free `written_frames - hw_delay_frames` microsecond clock (`whole_sec * 1e6 + rem * 1e6 / sr`) | `WP-AUD-02` | `AT-AUD-03` |
-| **`WP-AUD-05`** | B | `npkpw_drv.c` `D-149` `NPKDRV03` PipeWire Helper | `< 750`-LOC `C11` `libpipewire-0.3` process (`seccomp-bpf`, sealed `memfd`, sanitized proplist without `pipewire.*` access keys) | `WP-AUD-02` | `AT-AUD-04` |
-| **`WP-AUD-06`** | B | Pure-Nitpick `PipeWireShmBackend` (`PORT-AUD-03`) | `nbridge::Shm` ring attachment, `eventfd` quantum loop, device enumeration & stream routing | `WP-AUD-05` | `AT-AUD-04` |
-| **`WP-AUD-07`** | B | Linux Kernel ALSA `/dev/snd` Enumerator & `HW_REFINE`/`HW_PARAMS` | Pure-`sys()` `/dev/snd/controlC*` + `pcmC*D*p\|c` probe, `608`-byte `snd_pcm_hw_params` negotiation (`0xC2604110/11`) | `WP-AUD-01` | `AT-AUD-05` |
-| **`WP-AUD-08`** | B | Linux ALSA `SW_PARAMS`, `mmap` / `SYNC_PTR` & `CVE-2026-157456` Guard (`PORT-AUD-04`) | `136`-byte `SW_PARAMS` (`0xC0884113`), `DATA`/`STATUS`/`CONTROL` `mmap` + `SYNC_PTR` (`0xC0884123`) & `TTSTAMP` (`0x40044103`) `CLOCK_MONOTONIC` `tstamp`, `audio_tstamp` never read | `WP-AUD-07` | `AT-AUD-05`, `AT-AUD-07` |
-| **`WP-AUD-09`** | B | ALSA `-EPIPE` / `-ESTRPIPE` XRUN Recovery & `WRITEI`/`READI` Fallback | Sub-millisecond `PREPARE` (`0x00004140`) recovery on underrun/suspend + `24`-byte `snd_xferi` fallback | `WP-AUD-08` | `AT-AUD-05` |
-| **`WP-AUD-10`** | B | `OfflineAudioSink` & Sub-Quantum `PipeWire -> ALSA -> Null` Failover (`PORT-AUD-05`) | Deterministic CI offline renderer + automatic mid-playback backend hot-swap if `npkpw_drv` exits | `WP-AUD-06`, `WP-AUD-09` | `AT-AUD-08` |
-| **`WP-AUD-11`** | C | `Q2.30` Fixed-Point Gain/Pan Rampers & `int64` Accumulator (`PORT-AUD-06`) | Click-free linear/exponential gain envelopes, constant-power `sin`/`cos` LUT panner, `0` floats | `WP-AUD-01` | `AT-AUD-09` |
-| **`WP-AUD-12`** | C | `Q2.30` RBJ Audio-EQ-Cookbook Biquad Filter Bank | Zero-subnormal `LPF`, `HPF`, `BPF`, `Notch`, `Peaking`, `LowShelf`, `HighShelf` (`Direct Form II Transposed`, `Q2.30` `a` / `Q6.26` `b` coefficients, `int64` state) | `WP-AUD-11` | `AT-AUD-09` |
-| **`WP-AUD-13`** | C | `simd<float32, 4>` 64-Voice Mixer & `MXCSR` `FTZ/DAZ` Guard (`PORT-AUD-07`) | Planar 4-wide SIMD voice summer, `0x8040` subnormal suppression, `NaN`/`Inf` bit-mask scrubber | `WP-AUD-02` | `AT-AUD-09`, `AT-AUD-10` |
-| **`WP-AUD-14`** | C | `PolyphaseSrc147x160` & `HermiteFractionalSrc` (`PORT-AUD-08`) | Kaiser-windowed `44.1 <-> 48 kHz` polyphase FIR (`> 96 dB` SNR) + `Q16.16` 4-point Hermite drift resampler | `WP-AUD-11` | `AT-AUD-11` |
-| **`WP-AUD-15`** | C | 64-Sample Lookahead `TruePeakLimiter64` | Click-free `[-1.0, +1.0]` / `Q2.30` master bus ceiling limiter with smooth release envelope | `WP-AUD-13` | `AT-AUD-10` |
-| **`WP-AUD-16`** | D | Hardened WAV / RF64 Reader & Writer (`PORT-AUD-09`) | `RIFF`/`RF64`/`ds64`, 8/16/24/32-bit PCM, scrubbed Float32, `EXTENSIBLE`, & `CVE-2026-37555` IMA-ADPCM guard | `WP-AUD-01` | `AT-AUD-12` |
-| **`WP-AUD-17`** | D | `RFC 9639` FLAC Metadata, Sync, UTF-8 Index & CRC-8/CRC-16 Engine | `"fLaC"`, `STREAMINFO` (34B), `SEEKTABLE`, 15-bit frame sync (`0xFFF8`/`0xFFF9`), CRC-8 (`0x07`) & CRC-16 (`0x8005`) tables | `WP-AUD-01` | `AT-AUD-13` |
-| **`WP-AUD-18`** | D | `RFC 9639` FLAC Subframe, `int64` LPC (`1..32`) & Rice/Rice2 Decoder | Constant/Verbatim/Fixed(`0..4`)/LPC(`1..32`) checked `int64` predictor, partition order `0..15` bounded by block size, 33-bit stereo decorrelation | `WP-AUD-17` | `AT-AUD-14` |
-| **`WP-AUD-19`** | D | `RFC 9639` FLAC MD5 Verifier, Sample-Exact Seek & `FlacFixedEncoder` (`PORT-AUD-10`) | Running decoded-PCM MD5 check against `STREAMINFO` + `SEEKTABLE` binary search + lossless Fixed(`0..4`) encoder | `WP-AUD-18` | `AT-AUD-14`, `AT-AUD-15` |
-| **`WP-AUD-20`** | D | `RFC 3533` Ogg Framing, Page CRC-32 & `RFC 7845` `OpusHead`/`OpusTags` | `"OggS"` 27B page parser, segment lacing (`<= 65,307` B), `0x04C11DB7` CRC-32, `pre_skip` & `Q7.8` gain | `WP-AUD-01` | `AT-AUD-16` |
-| **`WP-AUD-21`** | D | `RFC 6716` Pure-Nitpick Opus Range Coder, SILK & CELT Frame Decoder (`PORT-AUD-11`) | Entropy range decoder, SILK LP voice path, CELT MDCT music path, Hybrid combiner & `80 ms` pre-roll seek | `WP-AUD-20` | `AT-AUD-17` |
-| **`WP-AUD-22`** | D | Codec Adversarial Fuzz & Truncated-Stream Quarantine Suite | Malformed WAV/ADPCM, forged FLAC LPC/Rice, corrupt Ogg granule/lacing corpus (`0` panics, `0` leaks) | `WP-AUD-16`, `WP-AUD-19`, `WP-AUD-21` | `AT-AUD-18` |
-| **`WP-AUD-23`** | E | Unified `AudioEngine`, `VoiceHandle` & Background Streaming Reader (`PORT-AUD-12`) | Double-buffered disk/memory codec feeder thread -> SPSC voice ring -> RT mixer graph | `WP-AUD-03`, `WP-AUD-04`, `WP-AUD-10`, `WP-AUD-12`, `WP-AUD-14`, `WP-AUD-15`, `WP-AUD-16`, `WP-AUD-19`, `WP-AUD-21` | `AT-AUD-19` |
-| **`WP-AUD-24`** | E | `npkbus` MPRIS2 (`org.mpris.MediaPlayer2`) & XDG Audio Device Hotplug | Zero-C D-Bus media transport controls + live headphones/HDMI sink switch notification via `npkbus` | `WP-AUD-23` | `AT-AUD-20` |
-| **`WP-AUD-25`** | E | `npkgui` Accessibility Earcons & `nitpick-ide` Build/Test Notification Cues | Sub-5ms zero-latency UI earcon synthesizer & master volume/mute accessibility preferences | `WP-AUD-23` | `AT-AUD-20` |
-| **`WP-AUD-26`** | F | NIKOS & `npkprove` Formal Soundness Gate Across All 12 Ports | `SROA -> ikos-pp -> ikos-analyzer` `0` errors / `0` warnings across `src/contracts`, `dsp`, `codecs`, `backends` | `WP-AUD-01..25` | `AT-AUD-21` |
-| **`WP-AUD-27`** | F | `-O0` vs `-O2` Deterministic Offline Render & Subnormal CPU Benchmark | Proves bit-exact `-O0 == -O2` `Q2.30` WAV/FLAC output & flat CPU time across `-200 dBFS` IIR decay | `WP-AUD-26` | `AT-AUD-09`, `AT-AUD-22` |
-| **`WP-AUD-28`** | F | Release Packaging, API Guide & `run_headless_audio_ci.sh` Gate | Complete `README.md`, `roadmap/MILESTONES.md`, and 1-command headless Linux CI runner | `WP-AUD-27` | `AT-AUD-22` |
+A WP writes only the files its row names, plus a unit test of its own at `tests/unit/<WP ID>.npk`. Where rows share a file (`part 1`, `part 2`, ...), each part depends on the one before it, so two of them never run at the same time.
+
+| WP ID | Track | Work Package Title | Exclusive Writable File(s) | Primary Deliverables | Prerequisites | Verification Gate |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- |
+| **`WP-AUD-01`** | A | Skeleton Init & `PORT-AUD-01` Audio Contracts | `nitpick.toml`, `scripts/build.sh`, `scripts/verify_seed.sh`, `src/contracts/audio_types.npk` | `nitpick.toml`, `src/contracts/audio_types.npk` (`SampleFormat`, `ChannelLayout`, `StreamConfig`, `AudioLimits`, `EAud*`) | Repo `ee13f39` | `AT-AUD-01` |
+| **`WP-AUD-02`** | A | Wait-Free `SpscPcmRing` & `SpscCmdRing` (`PORT-AUD-02`) | `src/contracts/spsc_rings.npk` | Power-of-two acquire/release SPSC sample & command rings (`spsc_query_counts`) with `0` locks/allocs | `WP-AUD-01` | `AT-AUD-02`, `AT-AUD-06` |
+| **`WP-AUD-03`** | A | Lock-Free `SpscRetireQueue` & Pre-Allocated Voice Arena | `src/engine/retire_queue.npk` | Non-RT janitor ring retiring finished sample buffers off the RT callback thread | `WP-AUD-02` | `AT-AUD-06` |
+| **`WP-AUD-04`** | A | Monotonic `AudioClockPage` & `audible_pts_us` Master Clock | `src/engine/master_clock.npk` | Drift-free `written_frames - hw_delay_frames` microsecond clock (`whole_sec * 1e6 + rem * 1e6 / sr`) | `WP-AUD-02` | `AT-AUD-03` |
+| **`WP-AUD-05`** | B | `npkpw_drv.c` `D-149` `NPKDRV03` PipeWire Helper | `driver/npkpw_drv.c` | `< 750`-LOC `C11` `libpipewire-0.3` process (`seccomp-bpf`, sealed `memfd`, sanitized proplist without `pipewire.*` access keys) | `WP-AUD-02` | `AT-AUD-04` |
+| **`WP-AUD-06`** | B | Pure-Nitpick `PipeWireShmBackend` (`PORT-AUD-03`) | `src/backends/pipewire_shm_client.npk` | `nbridge::Shm` ring attachment, `eventfd` quantum loop, device enumeration & stream routing | `WP-AUD-05` | `AT-AUD-04` |
+| **`WP-AUD-07`** | B | Linux Kernel ALSA `/dev/snd` Enumerator & `HW_REFINE`/`HW_PARAMS` | `src/backends/linux_alsa_pcm.npk` (part 1) | Pure-`sys()` `/dev/snd/controlC*` + `pcmC*D*p\|c` probe, `608`-byte `snd_pcm_hw_params` negotiation (`0xC2604110/11`) | `WP-AUD-01` | `AT-AUD-05` |
+| **`WP-AUD-08`** | B | Linux ALSA `SW_PARAMS`, `mmap` / `SYNC_PTR` & `CVE-2026-157456` Guard (`PORT-AUD-04`) | `src/backends/linux_alsa_pcm.npk` (part 2) | `136`-byte `SW_PARAMS` (`0xC0884113`), `DATA`/`STATUS`/`CONTROL` `mmap` + `SYNC_PTR` (`0xC0884123`) & `TTSTAMP` (`0x40044103`) `CLOCK_MONOTONIC` `tstamp`, `audio_tstamp` never read | `WP-AUD-07` | `AT-AUD-05`, `AT-AUD-07` |
+| **`WP-AUD-09`** | B | ALSA `-EPIPE` / `-ESTRPIPE` XRUN Recovery & `WRITEI`/`READI` Fallback | `src/backends/linux_alsa_pcm.npk` (part 3) | Sub-millisecond `PREPARE` (`0x00004140`) recovery on underrun/suspend + `24`-byte `snd_xferi` fallback | `WP-AUD-08` | `AT-AUD-05` |
+| **`WP-AUD-10`** | B | `OfflineAudioSink` & Sub-Quantum `PipeWire -> ALSA -> Null` Failover (`PORT-AUD-05`) | `src/backends/offline_null_sink.npk`, `tests/test_alsa_ioctl_and_failover.npk` | Deterministic CI offline renderer + automatic mid-playback backend hot-swap if `npkpw_drv` exits | `WP-AUD-06`, `WP-AUD-09` | `AT-AUD-08` |
+| **`WP-AUD-11`** | C | `Q2.30` Fixed-Point Gain/Pan Rampers & `int64` Accumulator (`PORT-AUD-06`) | `src/dsp/fixed_q30_biquad.npk` (part 1) | Click-free linear/exponential gain envelopes, constant-power `sin`/`cos` LUT panner, `0` floats | `WP-AUD-01` | `AT-AUD-09` |
+| **`WP-AUD-12`** | C | `Q2.30` RBJ Audio-EQ-Cookbook Biquad Filter Bank | `src/dsp/fixed_q30_biquad.npk` (part 2) | Zero-subnormal `LPF`, `HPF`, `BPF`, `Notch`, `Peaking`, `LowShelf`, `HighShelf` (`Direct Form II Transposed`, `Q2.30` `a` / `Q6.26` `b` coefficients, `int64` state) | `WP-AUD-11` | `AT-AUD-09` |
+| **`WP-AUD-13`** | C | `simd<float32, 4>` 64-Voice Mixer & `MXCSR` `FTZ/DAZ` Guard (`PORT-AUD-07`) | `src/dsp/simd_mixer_limiter.npk` (part 1) | Planar 4-wide SIMD voice summer, `0x8040` subnormal suppression, `NaN`/`Inf` bit-mask scrubber | `WP-AUD-02` | `AT-AUD-09`, `AT-AUD-10` |
+| **`WP-AUD-14`** | C | `PolyphaseSrc147x160` & `HermiteFractionalSrc` (`PORT-AUD-08`) | `src/dsp/resampler_polyphase.npk` | Kaiser-windowed `44.1 <-> 48 kHz` polyphase FIR (`> 96 dB` SNR) + `Q16.16` 4-point Hermite drift resampler | `WP-AUD-11` | `AT-AUD-11` |
+| **`WP-AUD-15`** | C | 64-Sample Lookahead `TruePeakLimiter64` | `src/dsp/simd_mixer_limiter.npk` (part 2) | Click-free `[-1.0, +1.0]` / `Q2.30` master bus ceiling limiter with smooth release envelope | `WP-AUD-13` | `AT-AUD-10` |
+| **`WP-AUD-16`** | D | Hardened WAV / RF64 Reader & Writer (`PORT-AUD-09`) | `src/codecs/wav_rf64.npk` | `RIFF`/`RF64`/`ds64`, 8/16/24/32-bit PCM, scrubbed Float32, `EXTENSIBLE`, & `CVE-2026-37555` IMA-ADPCM guard | `WP-AUD-01` | `AT-AUD-12` |
+| **`WP-AUD-17`** | D | `RFC 9639` FLAC Metadata, Sync, UTF-8 Index & CRC-8/CRC-16 Engine | `src/codecs/flac_rfc9639.npk` (part 1) | `"fLaC"`, `STREAMINFO` (34B), `SEEKTABLE`, 15-bit frame sync (`0xFFF8`/`0xFFF9`), CRC-8 (`0x07`) & CRC-16 (`0x8005`) tables | `WP-AUD-01` | `AT-AUD-13` |
+| **`WP-AUD-18`** | D | `RFC 9639` FLAC Subframe, `int64` LPC (`1..32`) & Rice/Rice2 Decoder | `src/codecs/flac_rfc9639.npk` (part 2) | Constant/Verbatim/Fixed(`0..4`)/LPC(`1..32`) checked `int64` predictor, partition order `0..15` bounded by block size, 33-bit stereo decorrelation | `WP-AUD-17` | `AT-AUD-14` |
+| **`WP-AUD-19`** | D | `RFC 9639` FLAC MD5 Verifier, Sample-Exact Seek & `FlacFixedEncoder` (`PORT-AUD-10`) | `src/codecs/flac_rfc9639.npk` (part 3), `tests/test_flac_rfc9639_vectors.npk` | Running decoded-PCM MD5 check against `STREAMINFO` + `SEEKTABLE` binary search + lossless Fixed(`0..4`) encoder | `WP-AUD-18` | `AT-AUD-14`, `AT-AUD-15` |
+| **`WP-AUD-20`** | D | `RFC 3533` Ogg Framing, Page CRC-32 & `RFC 7845` `OpusHead`/`OpusTags` | `src/codecs/ogg_opus.npk` (part 1) | `"OggS"` 27B page parser, segment lacing (`<= 65,307` B), `0x04C11DB7` CRC-32, `pre_skip` & `Q7.8` gain | `WP-AUD-01` | `AT-AUD-16` |
+| **`WP-AUD-21`** | D | `RFC 6716` Pure-Nitpick Opus Range Coder, SILK & CELT Frame Decoder (`PORT-AUD-11`) | `src/codecs/ogg_opus.npk` (part 2) | Entropy range decoder, SILK LP voice path, CELT MDCT music path, Hybrid combiner & `80 ms` pre-roll seek | `WP-AUD-20` | `AT-AUD-17` |
+| **`WP-AUD-22`** | D | Codec Adversarial Fuzz & Truncated-Stream Quarantine Suite | `tests/test_codec_fuzz_quarantine.npk` | Malformed WAV/ADPCM, forged FLAC LPC/Rice, corrupt Ogg granule/lacing corpus (`0` panics, `0` leaks) | `WP-AUD-16`, `WP-AUD-19`, `WP-AUD-21` | `AT-AUD-18` |
+| **`WP-AUD-23`** | E | Unified `AudioEngine`, `VoiceHandle` & Background Streaming Reader (`PORT-AUD-12`) | `src/engine/audio_engine.npk`, `tests/test_spsc_and_rt_noalloc.npk` | Double-buffered disk/memory codec feeder thread -> SPSC voice ring -> RT mixer graph | `WP-AUD-03`, `WP-AUD-04`, `WP-AUD-10`, `WP-AUD-12`, `WP-AUD-14`, `WP-AUD-15`, `WP-AUD-16`, `WP-AUD-19`, `WP-AUD-21` | `AT-AUD-19` |
+| **`WP-AUD-24`** | E | `npkbus` MPRIS2 (`org.mpris.MediaPlayer2`) & XDG Audio Device Hotplug | `src/engine/mpris_hotplug.npk` | Zero-C D-Bus media transport controls + live headphones/HDMI sink switch notification via `npkbus` | `WP-AUD-23` | `AT-AUD-20` |
+| **`WP-AUD-25`** | E | `npkgui` Accessibility Earcons & `nitpick-ide` Build/Test Notification Cues | `src/engine/earcons.npk` | Sub-5ms zero-latency UI earcon synthesizer & master volume/mute accessibility preferences | `WP-AUD-23` | `AT-AUD-20` |
+| **`WP-AUD-26`** | F | NIKOS & `npkprove` Formal Soundness Gate Across All 12 Ports | `scripts/verify_nikos_all.sh` | `SROA -> ikos-pp -> ikos-analyzer` `0` errors / `0` warnings across `src/contracts`, `dsp`, `codecs`, `backends` | `WP-AUD-01..25` | `AT-AUD-21` |
+| **`WP-AUD-27`** | F | `-O0` vs `-O2` Deterministic Offline Render & Subnormal CPU Benchmark | `tests/test_src_biquad_subnormals.npk` | Proves bit-exact `-O0 == -O2` `Q2.30` WAV/FLAC output & flat CPU time across `-200 dBFS` IIR decay | `WP-AUD-26` | `AT-AUD-09`, `AT-AUD-22` |
+| **`WP-AUD-28`** | F | Release Packaging, API Guide & `run_headless_audio_ci.sh` Gate | `README.md`, `roadmap/MILESTONES.md`, `scripts/run_headless_audio_ci.sh` | Complete `README.md`, `roadmap/MILESTONES.md`, and 1-command headless Linux CI runner | `WP-AUD-27` | `AT-AUD-22` |
 
 ## 6. Verbatim Live-Verified Phase-0 Seed (`src/seed/npkaudio_seed.npk`)
 
