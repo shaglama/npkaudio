@@ -1,0 +1,96 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkaudio (shaglama/npkaudio, Linux-only).
+mod:npkaudio_seed;
+
+pub fixed uint32:FLAC_SYNC_14BIT = 16382u32;      // 0x3FFE per RFC 9639 (Dec 2024)
+pub fixed uint32:OGGS_MAGIC_LE   = 1399285583u32; // "OggS" = 0x5367674F
+
+// 1. 64-Bit Checked WAV / RF64 / IMA-ADPCM Frame & Byte Calculator (defeats libsndfile CVE-2026-37555 32-bit multiply overflow!).
+pub func:validate_wav_pcm_budget = int64(int64:num_blocks, int64:samples_per_block, int64:channels, int64:bytes_per_sample, int64:max_pcm_bytes) pure never fails {
+    if ((num_blocks < 0i64) || (num_blocks > 1073741824i64)) { pass (0i64 - 1i64); }
+    if ((samples_per_block < 1i64) || (samples_per_block > 65536i64)) { pass (0i64 - 1i64); }
+    if ((channels < 1i64) || (channels > 8i64)) { pass (0i64 - 1i64); }
+    if ((bytes_per_sample < 1i64) || (bytes_per_sample > 4i64)) { pass (0i64 - 1i64); }
+    int64:cap = is (max_pcm_bytes < 0i64) : 0i64 : (is (max_pcm_bytes > 2147483648i64) : 2147483648i64 : max_pcm_bytes);
+    int64:total_frames = num_blocks * samples_per_block;
+    int64:frame_stride = channels * bytes_per_sample;
+    int64:total_bytes = total_frames * frame_stride;
+    if (total_bytes > cap) { pass (0i64 - 1i64); }
+    pass total_bytes;
+};
+
+// 2. Wait-Free SPSC Audio Ring Buffer Available/Writable Invariant (`0` locks, `0` allocations on RT thread).
+#[derive(Copy)]
+pub struct:SpscRingCounts = {
+    bool:valid;
+    int64:readable_frames;
+    int64:writable_frames;
+};
+
+pub func:spsc_query_counts = SpscRingCounts(int64:write_head, int64:read_tail, int64:cap_frames) pure never fails {
+    if ((cap_frames < 64i64) || (cap_frames > 1048576i64)) {
+        pass SpscRingCounts{ valid: false, readable_frames: 0i64, writable_frames: 0i64 };
+    }
+    if ((write_head < read_tail) || (read_tail < 0i64) || (write_head > 4611686018427387900i64)) {
+        pass SpscRingCounts{ valid: false, readable_frames: 0i64, writable_frames: 0i64 };
+    }
+    int64:used = write_head - read_tail;
+    if (used > cap_frames) {
+        pass SpscRingCounts{ valid: false, readable_frames: 0i64, writable_frames: 0i64 };
+    }
+    pass SpscRingCounts{ valid: true, readable_frames: used, writable_frames: cap_frames - used };
+};
+
+// 3. RFC 9639 FLAC 2-Tap Checked 64-Bit Linear Predictor Step (prevents 32-bit LPC accumulator wrap on 24/32-bit PCM!).
+// Samples are clamped to 33 bits, not 32: the side channel of a 32-bit stereo stream needs the extra bit.
+pub func:eval_flac_lpc2_i64 = int64(int64:s_prev1, int64:coeff1, int64:s_prev2, int64:coeff2, int64:qlp_shift, int64:residual) pure never fails {
+    int64:sp1 = is (s_prev1 < (0i64 - 4294967296i64)) : (0i64 - 4294967296i64) : (is (s_prev1 > 4294967295i64) : 4294967295i64 : s_prev1);
+    int64:sp2 = is (s_prev2 < (0i64 - 4294967296i64)) : (0i64 - 4294967296i64) : (is (s_prev2 > 4294967295i64) : 4294967295i64 : s_prev2);
+    int64:c1 = is (coeff1 < (0i64 - 32768i64)) : (0i64 - 32768i64) : (is (coeff1 > 32767i64) : 32767i64 : coeff1);
+    int64:c2 = is (coeff2 < (0i64 - 32768i64)) : (0i64 - 32768i64) : (is (coeff2 > 32767i64) : 32767i64 : coeff2);
+    int64:sh = is (qlp_shift < 0i64) : 0i64 : (is (qlp_shift > 31i64) : 31i64 : qlp_shift);
+    int64:res = is (residual < (0i64 - 2147483648i64)) : (0i64 - 2147483648i64) : (is (residual > 2147483647i64) : 2147483647i64 : residual);
+    int64:acc = (sp1 * c1) + (sp2 * c2);
+    int64:pred = acc >> sh;
+    pass (pred + res);
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    if ((raw validate_wav_pcm_budget(1000i64, 512i64, 2i64, 2i64, 16777216i64)) != 2048000i64) { pass 1i32; }
+    if ((raw validate_wav_pcm_budget(10000000i64, 4096i64, 2i64, 2i64, 16777216i64)) != (0i64 - 1i64)) { pass 2i32; }
+
+    SpscRingCounts:rc = raw spsc_query_counts(1536i64, 1024i64, 2048i64);
+    if ((!rc.valid) || (rc.readable_frames != 512i64) || ((rc.readable_frames + rc.writable_frames) != 2048i64)) { pass 3i32; }
+
+    int64:next_s = raw eval_flac_lpc2_i64(5000000i64, 2048i64, 4000000i64, 0i64 - 1024i64, 10i64, 25i64);
+    if (next_s != 6000025i64) { pass 4i32; }
+    if ((raw eval_flac_lpc2_i64(3000000000i64, 1i64, 0i64, 0i64, 0i64, 0i64)) != 3000000000i64) { pass 5i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
