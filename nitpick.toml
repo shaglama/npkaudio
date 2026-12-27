@@ -29,8 +29,8 @@ lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npkcompress
-#   npkbus
+#   npkbus      (PORT-BUS-08 only, for the rtkit and portal realtime requests of WP-AUD-24)
+# It uses nothing from npkcompress: Ogg's CRC-32 and FLAC's CRC-8, CRC-16 and MD5 are not in it and are written here.
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.

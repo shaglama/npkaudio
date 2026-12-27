@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkaudio` (skeleton commit `ee13f391ae38df9947c4ae01350300885b836189`)
 - **Ecosystem Build Tier**: `Tier 2` (Linux-only)
-- **Scope**: `28` Work Packages | `12` Frozen Interface Ports | `22` Acceptance Gates
+- **Scope**: `31` Work Packages | `13` Frozen Interface Ports | `23` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKAUDIO-MASTER-BLUEPRINT.md`
