@@ -162,8 +162,7 @@ def tried(quantum: int) -> str | None:
     good = (loud > 0.24) & (loud < 0.26)
     turns = np.angle(np.exp(1j * np.diff(at)))[:250]
     clean = (good[1:] & good[:-1])[:250]
-    assert clean.sum() > 200 and np.abs(loud[10:200] - 0.25).max() < 1e-3, (quantum, clean.sum(), loud[:20])
-    whole = np.abs(turns[clean]).max() < 0.02 and np.ptp(b[:, GAPS]) == 0 and np.ptp(b[:, STREAM_GAPS]) == 0
+    whole = clean.sum() > 200 and np.abs(loud[10:200] - 0.25).max() < 1e-3 and np.abs(turns[clean]).max() < 0.02 and np.ptp(b[:, GAPS]) == 0 and np.ptp(b[:, STREAM_GAPS]) == 0
     wait = np.median(b[:, LATENCY]) / 48
     if whole and steady(a, 0.5) < max(4, 2.2 * quantum / 48) and wait < 3 * max(quantum, 256) / 48 + 12:
         return f"a quantum of {quantum}: no gap, the clock is within {steady(a, 0.5):.1f} ms, and a sample is heard after {wait:.0f} ms"

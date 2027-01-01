@@ -89,7 +89,7 @@ The engine's block has 6.1 MiB: single words, commands for the mixer, voices tha
 | `audio_control` | asks for real-time rights, starts the helper, watches it and starts another one, asks for the list of loudspeakers | for its bell, or 50 ms |
 
 - **A voice** is a sound that was loaded: a gain, a place between the loudspeakers, a speed from 1/16 to 16 by a curve through four samples, and repetitions. The mixer says when one is over; only then may the application's side give its memory back.
-- **A stream** gets packets with times. What comes before the time that was asked for, after a jump, is decoded and not heard. Times that are within 20 ms of where the samples are lead to no gap, for files round them; others move the clock. When packets don't come in time, the stream is silent until a whole quantum is there again.
+- **A stream** gets packets with times. What comes before the time that was asked for, after a jump, is decoded and not heard. The first packet says when it begins, to the microsecond; later ones that are within 20 ms of where the samples are lead to no gap, for files round their times. Where sound is missing for up to a minute it is silent for as long; after a longer time, and when a packet comes from before, the clock moves. When packets don't come in time, the stream is silent until a whole quantum is there again.
 - **Beginnings and ends** of what wasn't silent there take 240 samples, so that nothing clicks.
 - **Files**: `audio_open` reads any of the three kinds, and `audio_go` finds any sample.
 - **Without threads**: `audio_render` makes the same samples in a loop, as fast as it goes.

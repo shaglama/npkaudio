@@ -334,6 +334,23 @@ things = [(OPEN, 0, F32, RATE, 2, 0, 0), *pushes(300, 0, 10), (RENDER, 0, 9600),
 [(answers, x)] = ask([(RATE, 256, things)])
 assert answers[-1][2] == 1 and np.abs(np.diff(x[:, 0] / ONE)).max() < 0.25 * 2 * np.pi * 300 / RATE + 0.25 / 150 and like(x[9600 + 400:9600 + 9000], 300, 4800 + 400 - LATE) < 1e-6, (answers[-1], np.abs(np.diff(x[:, 0] / ONE)).max())
 
+# Times that packets say: a sound that begins later than its film is silent until then, one that pauses too, and after a jump the first packet may begin anywhere near the place
+for begins, mix in (0, RATE), (13_000, RATE), (250_000, RATE), (2_000_000, 44100), (-13_000, RATE), (-130_000, RATE):
+    things = [(OPEN, 0, F32, RATE, 2, 0, 0), *pushes(500, 0, 30), (RENDER, 0, 4800), (FLUSH, 0, 10_000_000), *pushes(700, 10_000_000 + begins, 30), *pushes(700, 10_700_000 + begins, 30, 480 * 70), (RENDER, 0, 4 * mix), (STATE, 0)]
+    [(answers, x)] = ask([(mix, 256, things)])
+    x = x[4800 + LATE:]                                     # from 10 s on
+    off = max(begins, 0) * mix // 1_000_000                 # the first sample that is heard, and which one of the tone that is
+    near = lambda a, b: np.abs(x[a:b, 0] / ONE - 0.25 * np.sin(2 * np.pi * 700 * (np.arange(a, b) / mix - begins / 1e6))).max()
+    size, skip = int(0.3 * mix), 300
+    until = off + size + min(begins, 0) * mix // 1_000_000
+    assert (x[:max(off - 200, 0)] == 0).all() and near(off + skip, until - skip) < (1e-6 if mix == RATE else 2e-3), (begins, near(off + skip, until - skip))
+    again = int((0.7 + begins / 1e6) * mix)
+    assert (x[until + skip:again - skip] == 0).all() and near(again + skip, again + size - skip) < (1e-6 if mix == RATE else 2e-3), (begins, near(again + skip, again + size - skip))
+# What would be silent for more than a minute goes on at once, and the clock says so
+things = [(OPEN, 0, F32, RATE, 2, 0, 0), *pushes(500, 0, 10), *pushes(700, 100_000_000, 30), (RENDER, 0, 9600), (STATE, 0)]
+[(answers, x)] = ask([(RATE, 256, things)])
+assert like(x[4800 + 300:9600], 700, 300 - LATE) < 1e-6 and answers[-1][4] == 100_000_000 + (9600 - 4800 - LATE) * 1_000_000 // RATE, answers[-1]
+
 # Places: four streams; one that is closed gives its own to another, of which nothing of the old one is heard
 things = [(OPEN, 0, F32, RATE, 2, 0, 0)] * 5 + [(PUSH, 1, NO_TIME, 0, tone(400, 9600)), (RENDER, 0, 1000), (CLOSE, 1), (PUSH, 1, NO_TIME, 0, tone(400, 480)), (OPEN, 0, F32, RATE, 2, 0, 0), (PUSH, 9, NO_TIME, 0, tone(900, 9600)), (RENDER, 0, 9000), (STATE, 1), (STATE, 9)]
 [(answers, x)] = ask([(RATE, 256, things)])

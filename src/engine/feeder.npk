@@ -26,6 +26,7 @@ pub struct:StreamFeed = {
     bool:ended;
     int64:due;                                  // the time of the next sample, in microseconds
     int64:aim;                                  // nothing before this time is heard after a jump
+    bool:fresh;                                 // no packet has come since the stream began, or since a jump
 };
 func:no_wav_info = WavInfo() never fails { pass WavInfo{ status: AudioStatus.NotThis, codec: AudioCodec.PcmS16, rate: 48000i64, channels: 2i64, block: 4i64, block_frames: 1i64, frames: 0i64, data_from: 0i64, data_bytes: 0i64, mask: 0i64 }; };
 func:no_opus = OpusStreams() never fails { uint8[1]:b = [0u8]; OpusHead:h = raw opus_head(b[0i64...1i64], PrivateForm.OggOrMatroska); h.streams = 0i64; pass (raw opus_streams(@h)); };
@@ -33,7 +34,7 @@ pub func:stream_feed = StreamFeed(int64:number) never fails {
     uint8[1]:b = [0u8];
     Speakers:two = raw usual_speakers(2i64, ChannelOrder.Wave);
     pass StreamFeed{ number: number, form: Form.None, pcm: raw no_wav_info(), flac: raw flac_open(b[0i64...1i64]), flac_decoder: raw flac_decoder(), opus: raw no_opus(), mix: raw to_mix(@two, 48000i64, 48000i64),
-        rate: 48000i64, channels: 2i64, delay: 0i64, preroll: 0i64, bytes: raw list_init::<uint8>(4096i64), decoded: raw list_init::<int32>(8192i64), ready: raw list_init::<int32>(8192i64), given: 0i64, origin: 0i64, ended: false, due: 0i64, aim: 0i64 };
+        rate: 48000i64, channels: 2i64, delay: 0i64, preroll: 0i64, bytes: raw list_init::<uint8>(4096i64), decoded: raw list_init::<int32>(8192i64), ready: raw list_init::<int32>(8192i64), given: 0i64, origin: 0i64, ended: false, due: 0i64, aim: 0i64, fresh: true };
 };
 func:codec_at = AudioCodec(int64:n) pure never fails {
     pick (n) { (0i64) { pass AudioCodec.PcmU8; }, (1i64) { pass AudioCodec.PcmS16; }, (2i64) { pass AudioCodec.PcmS24; }, (3i64) { pass AudioCodec.PcmS32; }, (4i64) { pass AudioCodec.PcmF32; }, (5i64) { pass AudioCodec.PcmF64; },
@@ -51,6 +52,7 @@ func:begin_stream = AudioStatus(StreamFeed->:f, Shared:s, Entry->:e) never fails
     f.preroll = e.about[4i64];
     f.due = e.about[5i64];
     f.aim = f.due;
+    f.fresh = true;
     f.ended = false;
     f.form = Form.None;
     drop list_clear(@f.ready);
@@ -105,6 +107,7 @@ func:jump = NIL(StreamFeed->:f, Shared:s, Entry->:e) never fails {
     // Packets may come from a little before the time that is wanted: a decoder needs some to get going
     f.aim = e.about[1i64];
     f.due = f.aim;
+    f.fresh = true;
     f.delay = 0i64;
     if (f.form == Form.Opus) { drop opus_streams_reset(@f.opus); }
     Speakers:p = is (f.form == Form.Opus) : (raw speakers_of_opus(f)) : (raw usual_speakers(f.channels, ChannelOrder.Wave));
@@ -116,6 +119,26 @@ func:jump = NIL(StreamFeed->:f, Shared:s, Entry->:e) never fails {
     pass NIL;
 };
 func:speakers_of_opus = Speakers(StreamFeed->:f) never fails { OpusHead:h = f.opus.head; pass (raw opus_speakers(@h)); };
+fixed int64:LONGEST_SILENCE = 60000000i64;      // microseconds. What goes on even later goes on at once
+// Nothing is heard until the next packet begins, in `us` microseconds
+func:be_silent = NIL(StreamFeed->:f, Shared:s, int64:us) never fails {
+    int64:at = raw stream_at(f.number);
+    Ring:r = raw pcm_ring(s, f.number);
+    int64:rate = raw get(s, W_RATE);
+    if (!f.fresh) { drop finish_mix(@f.mix, @f.ready); }
+    int64:k = raw get(s, at + S_MARKS);
+    int64:m = at + S_MARK + (2i64 * (k & (MARKS - 1i64)));
+    drop set(s, m, (raw get(s, r.head)) + (f.ready.count / 2i64));
+    drop set(s, m + 1i64, f.due);
+    drop set(s, at + S_MARKS, k + 1i64);
+    int64:n = (us * rate) / 1000000i64;
+    drop list_reserve(@f.ready, 2i64 * n);
+    while (n > 0i64) decreases n { drop list_push(@f.ready, 0i32); drop list_push(@f.ready, 0i32); n = n - 1i64; }
+    Speakers:p = is (f.form == Form.Opus) : (raw speakers_of_opus(f)) : (raw usual_speakers(f.channels, ChannelOrder.Wave));
+    f.mix = raw to_mix(@p, f.rate, rate);
+    f.origin = (raw get(s, r.head)) + (f.ready.count / 2i64);
+    pass NIL;
+};
 func:decode_packet = NIL(StreamFeed->:f, Shared:s, Entry->:e) never fails {
     int64:at = raw stream_at(f.number);
     int64:n = f.bytes.count;
@@ -142,7 +165,12 @@ func:decode_packet = NIL(StreamFeed->:f, Shared:s, Entry->:e) never fails {
     int64:frames = f.decoded.count / (raw higher64(f.channels, 1i64));
     // The packet says when it begins. Its own clock counts on when that is nearly the same: times in files are often rounded to a millisecond
     int64:time = e.about[0i64];
-    if (time != NO_TIME) { int64:off = time - f.due; if ((off > 20000i64) || (off < -20000i64)) { f.due = time; } }
+    if (time != NO_TIME) {
+        int64:off = time - f.due;
+        if ((off > (is (f.fresh) : 0i64 : 20000i64)) && (off <= LONGEST_SILENCE)) { drop be_silent(f, s, off); }
+        if (f.fresh || (off > 20000i64) || (off < -20000i64)) { f.due = time; }
+    }
+    f.fresh = false;
     int64:from = raw lower64(f.delay, frames);
     f.delay = f.delay - from;
     int64:to = raw higher64(from, frames - (raw between64(e.about[1i64], 0i64, frames)));
