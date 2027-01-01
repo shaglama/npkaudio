@@ -1,0 +1,238 @@
+mod:flac_encoder;
+
+// Writes FLAC files (RFC 9639). Predictors are the five fixed ones, which costs a few percent of what the best encoder saves and is many times faster: the file is for keeping what a mixer has made.
+use "../contracts/audio_types.npk".*;
+use "./bits.npk".*;
+use "./flac.npk".{crc8, crc16, flac_sum_samples};
+use "./md5.npk".*;
+
+pub fixed int64:FLAC_BLOCK = 4096i64;
+fixed int64:MOST_PARTS = 6i64;                  // a block is divided into up to 2^6 parts, each with a parameter of its own
+
+pub struct:FlacEncoder = {
+    AudioStatus:status;                         // Unsupported when it can't write such samples
+    BitWriter:w;                                // the file so far. Its first 42 bytes are right only after flac_finish
+    int64:rate; int64:channels; int64:bits;
+    int64:frames; int64:number;                 // of samples, and of blocks
+    int64:least_frame; int64:most_frame;        // bytes
+    Md5:sum;
+    List<int32>:late;                           // samples that don't fill a block yet
+    List<int64>:x; List<int64>:e; List<int64>:best;
+};
+pub func:flac_begin = FlacEncoder(int64:rate, int64:channels, int64:bits) never fails {
+    bool:good = ((rate >= 1i64) && (rate <= 1048575i64) && (channels >= 1i64) && (channels <= 8i64) && (bits >= 4i64) && (bits <= 32i64));
+    FlacEncoder:f = FlacEncoder{ status: is (good) : AudioStatus.Ok : AudioStatus.Unsupported, w: raw bit_writer(), rate: rate, channels: raw between64(channels, 1i64, 8i64), bits: bits, frames: 0i64, number: 0i64,
+                                 least_frame: 16777215i64, most_frame: 0i64, sum: raw md5_begin(), late: raw list_init::<int32>(8192i64), x: raw list_init::<int64>(8192i64), e: raw list_init::<int64>(4096i64),
+                                 best: raw list_init::<int64>(4096i64) };
+    int64:i = 0i64;
+    while (i < 42i64) decreases (42i64 - i) { drop put_bits(@f.w, 0i64, 8i64); i = i + 1i64; }
+    pass move(f);
+};
+// Samples of `bits` bits, whole moments of all channels.
+pub func:flac_add = NIL(FlacEncoder->:f, fixed int32[]:samples) never fails {
+    if (f.status != AudioStatus.Ok) { pass NIL; }
+    drop flac_sum_samples(@f.sum, samples, f.bits);
+    int64:i = 0i64;
+    while (i < samples.len) decreases (samples.len - i) {
+        drop list_push(@f.late, samples[i]);
+        i = i + 1i64;
+        if (f.late.count >= FLAC_BLOCK * f.channels) { drop write_block(f, FLAC_BLOCK); drop list_clear(@f.late); }
+    }
+    pass NIL;
+};
+// Writes what is left, and the beginning of the file.
+pub func:flac_finish = NIL(FlacEncoder->:f) never fails {
+    if (f.status != AudioStatus.Ok) { pass NIL; }
+    if (f.late.count >= f.channels) { drop write_block(f, f.late.count / f.channels); drop list_clear(@f.late); }
+    BitWriter:h = raw bit_writer();
+    drop put_bits(@h, 1716281667i64, 32i64);
+    drop put_bits(@h, 128i64, 8i64);                // the last block of metadata, and the first
+    drop put_bits(@h, 34i64, 24i64);
+    drop put_bits(@h, FLAC_BLOCK, 16i64);
+    drop put_bits(@h, FLAC_BLOCK, 16i64);
+    drop put_bits(@h, is (f.most_frame == 0i64) : 0i64 : f.least_frame, 24i64);
+    drop put_bits(@h, f.most_frame, 24i64);
+    drop put_bits(@h, f.rate, 20i64);
+    drop put_bits(@h, f.channels - 1i64, 3i64);
+    drop put_bits(@h, f.bits - 1i64, 5i64);
+    drop put_bits(@h, f.frames & 68719476735i64, 36i64);
+    uint8[16]:sum = raw md5_end(@f.sum);
+    int64:i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { drop put_bits(@h, sum[i] => int64, 8i64); i = i + 1i64; }
+    i = 0i64;
+    while ((i < 42i64) && (i < h.bytes.count) && (i < f.w.bytes.count)) decreases (42i64 - i) { f.w.bytes[i] = h.bytes[i]; i = i + 1i64; }
+    pass NIL;
+};
+
+func:write_block = NIL(FlacEncoder->:f, int64:n) never fails {
+    int64:from = f.w.bytes.count;
+    int64:channels = f.channels;
+    drop list_clear(@f.x);
+    int64:k = 0i64;
+    while (k < channels) decreases (channels - k) {
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop list_push(@f.x, f.late[(channels * i) + k] => int64); i = i + 1i64; }
+        k = k + 1i64;
+    }
+    // Two channels as they are, or one and the difference, or the middle and the difference: what costs least
+    int64:mode = channels - 1i64;
+    if (channels == 2i64) {
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { int64:a = f.x[i]; int64:b = f.x[n + i]; drop list_push(@f.x, a - b); i = i + 1i64; }
+        i = 0i64;
+        while (i < n) decreases (n - i) { int64:a = f.x[i]; int64:b = f.x[n + i]; drop list_push(@f.x, (a + b) >> 1i64); i = i + 1i64; }
+        int64[4]:cost = [raw rough_cost(@f.x, 0i64, n), raw rough_cost(@f.x, n, n), raw rough_cost(@f.x, 2i64 * n, n), raw rough_cost(@f.x, 3i64 * n, n)];
+        int64:least = cost[0i64] + cost[1i64];
+        if (cost[0i64] + cost[2i64] < least) { least = cost[0i64] + cost[2i64]; mode = 8i64; }
+        if (cost[1i64] + cost[2i64] < least) { least = cost[1i64] + cost[2i64]; mode = 9i64; }
+        if (cost[2i64] + cost[3i64] < least) { mode = 10i64; }
+    }
+    BitWriter->:w = @f.w;
+    drop put_bits(w, 65528i64, 16i64);
+    drop put_bits(w, is (n == FLAC_BLOCK) : 12i64 : 7i64, 4i64);
+    drop put_bits(w, 0i64, 4i64);                   // the rate is that of the file, and so are the bits
+    drop put_bits(w, mode, 4i64);
+    drop put_bits(w, 0i64, 4i64);
+    drop put_number(w, f.number);
+    if (n != FLAC_BLOCK) { drop put_bits(w, n - 1i64, 16i64); }
+    int64:check = raw crc8(w.bytes[from...w.bytes.count], 0i64, w.bytes.count - from);
+    drop put_bits(w, check, 8i64);
+    if (mode < 8i64) { k = 0i64; while (k < channels) decreases (channels - k) { drop write_channel(f, k * n, n, f.bits); k = k + 1i64; } }
+    else {
+        drop write_channel(f, is (mode == 8i64) : 0i64 : (is (mode == 9i64) : 2i64 * n : 3i64 * n), n, is (mode == 9i64) : f.bits + 1i64 : f.bits);
+        drop write_channel(f, is (mode == 9i64) : n : 2i64 * n, n, is (mode == 9i64) : f.bits : f.bits + 1i64);
+    }
+    drop put_to_byte(@f.w);
+    int64:all = raw crc16(f.w.bytes[from...f.w.bytes.count], 0i64, f.w.bytes.count - from);
+    drop put_bits(@f.w, all, 16i64);
+    int64:size = f.w.bytes.count - from;
+    f.least_frame = raw lower64(f.least_frame, size);
+    f.most_frame = raw higher64(f.most_frame, size);
+    f.frames = f.frames + n;
+    f.number = f.number + 1i64;
+    pass NIL;
+};
+// As UTF-8 writes a character, but up to 36 bits.
+func:put_number = NIL(BitWriter->:w, int64:v) never fails {
+    if (v < 128i64) { drop put_bits(w, v, 8i64); pass NIL; }
+    int64:more = 1i64;
+    while ((more < 6i64) && (v >= (1i64 << ((5i64 * more) + 6i64)))) decreases (6i64 - more) { more = more + 1i64; }
+    drop put_bits(w, ((65280i64 >> (more + 1i64)) & 255i64) | (v >> (6i64 * more)), 8i64);
+    while (more > 0i64) decreases more { more = more - 1i64; drop put_bits(w, 128i64 | ((v >> (6i64 * more)) & 63i64), 8i64); }
+    pass NIL;
+};
+func:size64 = int64(int64:v) pure never fails { pass (is (v < 0i64) : -v : v); };
+// What is left of a channel after the second difference: about what it costs.
+func:rough_cost = int64(List<int64>->:x, int64:from, int64:n) never fails {
+    int64:sum = 0i64;
+    int64:i = 2i64;
+    while (i < n) decreases (n - i) { sum = sum + (raw size64((<-x)[from + i] - (2i64 * (<-x)[from + i - 1i64]) + (<-x)[from + i - 2i64])); i = i + 1i64; }
+    pass sum;
+};
+func:zigzag = int64(int64:v) pure never fails { pass (is (v < 0i64) : (-2i64 * v) - 1i64 : 2i64 * v); };
+
+func:write_channel = NIL(FlacEncoder->:f, int64:from, int64:n, int64:bits) never fails {
+    // Nothing but one number?
+    bool:same = true;
+    int64:i = 1i64;
+    while (same && (i < n)) decreases (n - i) { same = (f.x[from + i] == f.x[from]); i = i + 1i64; }
+    if (same) {
+        drop put_bits(@f.w, 0i64, 8i64);
+        drop put_bits(@f.w, f.x[from], bits);
+        pass NIL;
+    }
+    // The order whose residual is the smallest
+    int64[5]:sums = [];
+    i = 4i64;
+    while (i < n) decreases (n - i) {
+        int64:a = f.x[from + i];
+        int64:b = f.x[from + i - 1i64];
+        int64:c = f.x[from + i - 2i64];
+        int64:d = f.x[from + i - 3i64];
+        int64:e = f.x[from + i - 4i64];
+        sums[0i64] = sums[0i64] + (raw size64(a));
+        sums[1i64] = sums[1i64] + (raw size64(a - b));
+        sums[2i64] = sums[2i64] + (raw size64(a - (2i64 * b) + c));
+        sums[3i64] = sums[3i64] + (raw size64(a - (3i64 * (b - c)) - d));
+        sums[4i64] = sums[4i64] + (raw size64(a - (4i64 * (b + d)) + (6i64 * c) + e));
+        i = i + 1i64;
+    }
+    int64:order = 0i64;
+    int64:k = 1i64;
+    while (k < 5i64) decreases (5i64 - k) { if ((sums[k] < sums[order]) && (n > 4i64)) { order = k; } k = k + 1i64; }
+    drop list_clear(@f.e);
+    i = 0i64;
+    bool:good = true;
+    while (i < n) decreases (n - i) {
+        int64:v = f.x[from + i];
+        if (i >= order) {
+            if (order == 1i64) { v = v - f.x[from + i - 1i64]; }
+            if (order == 2i64) { v = v - (2i64 * f.x[from + i - 1i64]) + f.x[from + i - 2i64]; }
+            if (order == 3i64) { v = v - (3i64 * (f.x[from + i - 1i64] - f.x[from + i - 2i64])) - f.x[from + i - 3i64]; }
+            if (order == 4i64) { v = v - (4i64 * (f.x[from + i - 1i64] + f.x[from + i - 3i64])) + (6i64 * f.x[from + i - 2i64]) + f.x[from + i - 4i64]; }
+            // A residual has to fit into 32 bits
+            if ((raw size64(v)) >= 2147483648i64) { good = false; }
+        }
+        drop list_push(@f.e, v);
+        i = i + 1i64;
+    }
+    int64:parts = 0i64;
+    int64:least = 0i64;
+    if (good) {
+        least = raw rice_cost(@f.e, n, order, 0i64);
+        k = 1i64;
+        while ((k <= MOST_PARTS) && (((n >> k) << k) == n) && ((n >> k) > order)) decreases (MOST_PARTS + 1i64 - k) {
+            int64:c = raw rice_cost(@f.e, n, order, k);
+            if (c < least) { least = c; parts = k; }
+            k = k + 1i64;
+        }
+    }
+    if ((!good) || (least + (order * bits) >= n * bits)) {
+        drop put_bits(@f.w, 2i64, 8i64);            // as they are
+        i = 0i64;
+        while (i < n) decreases (n - i) { drop put_bits(@f.w, f.x[from + i], bits); i = i + 1i64; }
+        pass NIL;
+    }
+    drop put_bits(@f.w, (8i64 + order) << 1i64, 8i64);
+    i = 0i64;
+    while (i < order) decreases (order - i) { drop put_bits(@f.w, f.x[from + i], bits); i = i + 1i64; }
+    drop put_bits(@f.w, 1i64, 2i64);                // parameters of 5 bits
+    drop put_bits(@f.w, parts, 4i64);
+    int64:part = n >> parts;
+    k = 0i64;
+    while (k < (1i64 << parts)) decreases ((1i64 << parts) - k) {
+        int64:a = raw higher64(part * k, order);
+        int64:b = part * (k + 1i64);
+        int64:p = (raw rice_part(@f.e, a, b)).p;
+        drop put_bits(@f.w, p, 5i64);
+        while (a < b) decreases (b - a) {
+            int64:v = raw zigzag(f.e[a]);
+            int64:high = v >> p;
+            while (high >= 32i64) decreases high { drop put_bits(@f.w, 0i64, 32i64); high = high - 32i64; }
+            drop put_bits(@f.w, 1i64, high + 1i64);
+            drop put_bits(@f.w, v, p);
+            a = a + 1i64;
+        }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+#[derive(Copy)]
+struct:RicePart = { int64:p; int64:cost; };
+// The parameter for a part, and what it costs in bits.
+func:rice_part = RicePart(List<int64>->:e, int64:from, int64:to) never fails {
+    int64:n = to - from;
+    int64:sum = 0i64;
+    int64:i = from;
+    while (i < to) decreases (to - i) { sum = sum + (raw zigzag((<-e)[i])); i = i + 1i64; }
+    int64:p = 0i64;
+    while ((p < 30i64) && ((n << (p + 1i64)) < sum)) decreases (30i64 - p) { p = p + 1i64; }
+    pass RicePart{ p: p, cost: 5i64 + (n * (p + 1i64)) + (sum >> p) };
+};
+func:rice_cost = int64(List<int64>->:e, int64:n, int64:order, int64:parts) never fails {
+    int64:part = n >> parts;
+    int64:sum = 0i64;
+    int64:k = 0i64;
+    while (k < (1i64 << parts)) decreases ((1i64 << parts) - k) { RicePart:q = raw rice_part(e, raw higher64(part * k, order), part * (k + 1i64)); sum = sum + q.cost; k = k + 1i64; }
+    pass sum;
+};

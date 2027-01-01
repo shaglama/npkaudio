@@ -1,0 +1,106 @@
+mod:wp17_flac;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/codecs/flac.npk".*;
+use "../src/codecs/flac_encoder.npk".*;
+use "../src/codecs/md5.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:signed32 = int64(fixed uint8[]:b, int64:at) never fails {
+    int64:v = (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64);
+    pass (is (v >= 2147483648i64) : v - 4294967296i64 : v);
+};
+func:put_samples = NIL(Out->:o, fixed int32[]:s) never fails {
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) { drop put32(o, s[i] => int64); i = i + 1i64; }
+    pass NIL;
+};
+
+// Each case is a FLAC file, or, when n[0] is 3, samples of 32 bits that become one: n[1] is the rate, n[2] says how many channels and n[3] how many bits. The answer is the file.
+// n[0]: 0 decodes all of it, 1 goes to the sample n[1] and decodes n[2] frames from there, 2 does as 0 and leaves the samples out.
+// 4 asks where the first frame is. The answer: a status, how many samples of each channel there were, whether they have the checksum of the file, and how many frames; then the rate, channels, bits and number of samples of the file, and the samples.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    FlacDecoder:d = raw flac_decoder();
+    List<int32>:out = raw list_init::<int32>(8192i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        fixed uint8[]:f = b[c.from...c.to];
+        o.n = 0i64;
+        if (c.n[0i64] == 3i64) {
+            FlacEncoder:e = raw flac_begin(c.n[1i64], c.n[2i64], c.n[3i64]);
+            int64:from = 0i64;
+            int64:step = 4i64 * c.n[2i64] * 1000i64;
+            while (from < f.len) decreases (f.len - from) {
+                drop list_clear(@out);
+                int64:i = from;
+                from = raw lower64(from + step, f.len);
+                while (i + 4i64 <= from) decreases (from - i) { drop list_push(@out, (raw signed32(f, i)) =>! int32); i = i + 4i64; }
+                int64:count = out.count;
+                drop flac_add(@e, out[0i64...count]);
+                step = step + (4i64 * c.n[2i64] * 777i64);
+            }
+            drop flac_finish(@e);
+            drop answer(e.status =>! int64, e.frames, 0i64, e.number, e.w.bytes[0i64...e.w.bytes.count]);
+            at = c.to;
+            continue;
+        }
+        FlacInfo:q = raw flac_open(f);
+        if (c.n[0i64] == 4i64) { drop put64(@o, q.data_from); drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]); at = c.to; continue; }
+        if (q.status == AudioStatus.NotThis) { q = raw flac_open_frames(@d, f); }
+        drop put64(@o, q.rate); drop put64(@o, q.channels); drop put64(@o, q.bits); drop put64(@o, q.frames);
+        Md5:m = raw md5_begin();
+        int64:p = q.data_from;
+        int64:n = 0i64;
+        int64:frames = 0i64;
+        int64:first = -1i64;
+        AudioStatus:s = q.status;
+        if ((s == AudioStatus.Ok) && (c.n[0i64] == 1i64)) { p = raw flac_find(@q, f, c.n[1i64]); if (p < 0i64) { s = AudioStatus.End; } }
+        while (s == AudioStatus.Ok) decreases (f.len + 1i64 - p) {
+            drop list_clear(@out);
+            FlacFrame:r = raw flac_decode_frame(@d, @q, f, p, @out);
+            s = r.status;
+            if (s != AudioStatus.Ok) { break; }
+            if (first < 0i64) { first = r.first; drop put64(@o, first); }
+            p = p + r.used;
+            n = n + r.frames;
+            frames = frames + 1i64;
+            int64:count = out.count;
+            drop flac_sum_samples(@m, out[0i64...count], q.bits);
+            if (c.n[0i64] != 2i64) { drop put_samples(@o, out[0i64...count]); }
+            if ((c.n[0i64] == 1i64) && (frames >= c.n[2i64])) { break; }
+        }
+        uint8[16]:sum = raw md5_end(@m);
+        bool:same = q.has_sum;
+        int64:i = 0i64;
+        while (i < 16i64) decreases (16i64 - i) { if (sum[i] != q.sum[i]) { same = false; } i = i + 1i64; }
+        drop answer(s =>! int64, n, is (same) : 1i64 : 0i64, frames, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) { if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); } exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

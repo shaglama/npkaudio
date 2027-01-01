@@ -1,0 +1,11 @@
+mod:helper_interface;
+
+// The three calls that the helper answers. In a module of its own, because the compiler makes functions of this block, and it can't do that where it also derives something for a struct.
+use "../../../nitpick/lib/nbridge.npk".*;
+
+// Both sides hash this. driver/npkpw_drv.c has the same lines, and a helper of another version is not even started.
+extern:"npkpw_drv" = {
+    func:npkpw_open = int64(Bridge->:b, uint8[]:environment, uint8[]:name, uint8[]:target, int64:at, Duration:within);
+    func:npkpw_active = int64(Bridge->:b, int64:active, Duration:within);
+    func:npkpw_sinks = int64(Bridge->:b, int64:at, int64:size, Duration:within);
+};

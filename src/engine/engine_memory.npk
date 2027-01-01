@@ -1,0 +1,191 @@
+mod:engine_memory;
+
+// What the threads of the engine share, and where it stands: words of one block (contracts/shared.npk). The application writes commands and packets, the feeder decoded sound, the mixer what it has used; who writes a word is said
+// with it, and nobody else does.
+use "../contracts/audio_types.npk".*;
+use "../contracts/shared.npk".*;
+
+pub fixed int64:MOST_STREAMS = 4i64;
+pub fixed int64:MOST_VOICES = 64i64;
+
+// --- Single words
+pub fixed int64:W_STOP = 0i64;                  // application: 1 when everything should end
+pub fixed int64:W_RATE = 1i64;                  // application, before anything starts: samples of the mix in a second
+pub fixed int64:W_QUANTUM = 2i64;               // and how many are mixed at once
+pub fixed int64:W_WISH = 3i64;                  // application: which way to the loudspeakers is wanted, an AudioBackend
+pub fixed int64:W_CARD = 4i64;                  // and which device of ALSA, -1 for any
+pub fixed int64:W_DEVICE = 5i64;
+pub fixed int64:W_DEPTH = 6i64;                 // and how many quanta wait before a loudspeaker
+pub fixed int64:W_REST_AFTER = 7i64;            // and after how many samples of silence the loudspeakers are left alone; 0 for never
+pub fixed int64:W_BACKEND = 8i64;               // mixer: which one it is
+pub fixed int64:W_GAPS = 9i64;                  // mixer: how often there was nothing to play
+pub fixed int64:W_LATENCY = 10i64;              // mixer: how long a sample takes to be heard, in samples
+pub fixed int64:W_THREAD = 11i64;               // mixer: its number for the kernel
+pub fixed int64:W_QUIETEST = 12i64;             // mixer: how far the limiter went down lately, Q30
+pub fixed int64:W_HELPER_LEFT = 13i64;          // mixer: the last helper whose memory it doesn't look at any more
+pub fixed int64:W_DEVICE_RATE = 14i64;          // mixer: of the device, when it differs
+pub fixed int64:W_RESTING = 15i64;              // mixer: 1 while it sleeps, and the loudspeakers too
+pub fixed int64:W_GRANT = 16i64;                // control: a RealTimeGrant
+pub fixed int64:W_HELPER = 17i64;               // control: which helper there is, 1, 2, 3...; 0 for none
+pub fixed int64:W_HELPER_AT = 18i64;            // control: where its memory is
+pub fixed int64:W_HELPER_WORDS = 19i64;
+pub fixed int64:W_RESTARTS = 20i64;             // control: how many helpers there were after the first
+pub fixed int64:W_SERVER = 21i64;               // control: 0 while it isn't known whether there is a sound server, 1 when there is one, 2 when there is none
+pub fixed int64:W_LISTED = 22i64;               // control: which list of loudspeakers stands in the memory
+pub fixed int64:W_LIST_ASKED = 26i64;           // application: which one it wants
+pub fixed int64:W_OUTPUTS = 27i64;              // application: how often another loudspeaker was chosen
+pub fixed int64:W_FEEDER_BELL = 24i64;          // rung by the application and the mixer: there is something to do
+pub fixed int64:W_CONTROL_BELL = 25i64;         // rung by the mixer and the application
+pub fixed int64:W_MIXER_BELL = 28i64;           // rung by all others, but only while it sleeps
+pub func:wake_mixer = NIL(Shared:s) never fails { if ((raw get(s, W_RESTING)) != 0i64) { drop tell_change(s, W_MIXER_BELL); } pass NIL; };
+
+// --- What time it is at the loudspeaker. A writer makes the first word odd, then writes the others, then makes it even
+pub fixed int64:CLOCK_AT = 32i64;
+pub struct:ClockPage = { int64:ns; int64:written; int64:waiting; int64:rate; };        // at `ns`, `written` samples had been handed out, of which `waiting` weren't heard yet
+
+// --- Rings
+pub fixed int64:COMMAND_WORDS = 8i64;
+pub func:command_ring = Ring(Shared:s) never fails { pass Ring{ s: s, head: 64i64, tail: 72i64, from: 1024i64, size: 2048i64 }; };
+pub func:retired_ring = Ring(Shared:s) never fails { pass Ring{ s: s, head: 80i64, tail: 88i64, from: 3072i64, size: 256i64 }; };
+
+#[derive(Copy)]
+pub enum:Command = { None; Play; Stop; StopAll; VoiceGain; VoicePlace; Master; Mute; };
+pub func:command_of = Command(int64:n) pure never fails {
+    pick (n) { (1i64) { pass Command.Play; }, (2i64) { pass Command.Stop; }, (3i64) { pass Command.StopAll; }, (4i64) { pass Command.VoiceGain; }, (5i64) { pass Command.VoicePlace; }, (6i64) { pass Command.Master; }, (7i64) { pass Command.Mute; },
+        (*) { pass Command.None; } }
+};
+
+// --- Texts for the thread that starts the helper: where its program is, what PipeWire's library should find in its environment, where PipeWire's socket is, this program's name, and the chosen loudspeaker. A word with the length,
+// and the bytes
+fixed int64[6]:TEXT_AT = [3328i64, 3456i64, 3872i64, 4000i64, 4032i64, 4096i64];
+pub fixed int64:T_PROGRAM = 0i64;
+pub fixed int64:T_ENVIRONMENT = 1i64;           // NAME=value and a 0, one behind the other
+pub fixed int64:T_SOCKET = 2i64;
+pub fixed int64:T_NAME = 3i64;
+pub fixed int64:T_OUTPUT = 4i64;
+pub func:put_text = bool(Shared:s, int64:k, fixed uint8[]:b) never fails {
+    int64:at = TEXT_AT[k];
+    if (b.len > 8i64 * (TEXT_AT[k + 1i64] - at - 1i64)) { pass false; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop put_at(s, (8i64 * (at + 1i64)) + i, 1i64, b[i] => int64); i = i + 1i64; }
+    drop set(s, at, b.len);
+    pass true;
+};
+pub func:get_text = List<uint8>(Shared:s, int64:k) never fails {
+    int64:at = TEXT_AT[k];
+    int64:n = raw between64(raw get(s, at), 0i64, 8i64 * (TEXT_AT[k + 1i64] - at - 1i64));
+    List<uint8>:l = raw list_init::<uint8>(n + 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@l, (raw get_at(s, (8i64 * (at + 1i64)) + i, 1i64)) =>! uint8); i = i + 1i64; }
+    pass move(l);
+};
+
+// --- A stream: packets on their way to the feeder, and decoded sound on its way to the mixer
+fixed int64:STREAMS_AT = 4096i64;
+pub fixed int64:PCM_FRAMES = 65536i64;          // 1.4 s
+pub fixed int64:PACKET_WORDS = 131072i64;       // 1 MiB
+fixed int64:STREAM_WORDS = 199680i64;
+pub fixed int64:S_OPEN = 0i64;                  // application: 1 while it is open
+pub fixed int64:S_PAUSED = 1i64;                // application
+pub fixed int64:S_GAIN = 2i64;                  // application: Q30
+pub fixed int64:S_FLUSHES = 3i64;               // application: how often everything that waits was thrown away
+pub fixed int64:S_FLUSHED = 8i64;               // feeder: how many of these it knows
+pub fixed int64:S_FROM = 9i64;                  // feeder: the first sample of the ring that should still be heard
+pub fixed int64:S_END = 10i64;                  // feeder: behind the last sample there will be; -1 while that isn't known
+pub fixed int64:S_STATUS = 11i64;               // feeder: an AudioStatus
+pub fixed int64:S_MARKS = 12i64;                // feeder: how many marks there were
+pub fixed int64:S_BROKEN = 13i64;               // feeder: packets that couldn't be read
+pub fixed int64:S_STEPS = 24i64;                // mixer: how many entries the history got
+pub fixed int64:S_GAPS = 25i64;                 // mixer: how often there wasn't enough
+pub fixed int64:S_HISTORY = 128i64;             // mixer: 64 times which sample of the mix came first, which of the stream, and how many
+pub fixed int64:S_MARK = 197632i64;             // feeder: 1,024 times which sample of the stream is at what time: as many as there can be packets of 2.5 ms in the ring, and more
+pub fixed int64:MARKS = 1024i64;
+pub fixed int64:HISTORY = 64i64;
+pub func:stream_at = int64(int64:k) never fails { pass STREAMS_AT + (STREAM_WORDS * (raw between64(k, 0i64, MOST_STREAMS - 1i64))); };
+pub func:pcm_ring = Ring(Shared:s, int64:k) never fails { int64:a = raw stream_at(k); pass Ring{ s: s, head: a + 32i64, tail: a + 40i64, from: a + 1024i64, size: PCM_FRAMES }; };
+pub func:packet_ring = Ring(Shared:s, int64:k) never fails { int64:a = raw stream_at(k); pass Ring{ s: s, head: a + 48i64, tail: a + 56i64, from: a + 1024i64 + PCM_FRAMES, size: PACKET_WORDS }; };
+// Behind them the list of loudspeakers: its length, and the bytes
+pub fixed int64:LIST_AT = 802816i64;
+pub fixed int64:LIST_WORDS = 2049i64;
+pub func:engine_words = int64() never fails { pass LIST_AT + LIST_WORDS; };
+
+// What the packet ring has: a word with the kind and how many bytes follow, six words that depend on the kind, and the bytes, eight in a word
+pub fixed int64:ENTRY_WORDS = 7i64;
+pub fixed int64:ENTRY_OPEN = 1i64;
+pub fixed int64:ENTRY_PACKET = 2i64;
+pub fixed int64:ENTRY_FLUSH = 3i64;
+pub fixed int64:ENTRY_END = 4i64;
+pub func:words_of = int64(int64:bytes) pure never fails { pass ENTRY_WORDS + ((bytes + 7i64) >> 3i64); };
+pub func:put_entry = bool(Ring->:r, int64:kind, int64[6]->:about, fixed uint8[]:b) never fails {
+    int64:n = raw words_of(b.len);
+    RingState:q = raw ring_state(r);
+    // A little is left for what must always find room
+    if (q.free < n + (is (kind == ENTRY_PACKET) : 64i64 : 0i64)) { pass false; }
+    drop poke(r.s, raw ring_at(r, q.head), kind | (b.len << 8i64));
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) { drop poke(r.s, raw ring_at(r, q.head + 1i64 + i), (<-about)[i]); i = i + 1i64; }
+    i = 0i64;
+    while (8i64 * i < b.len) decreases (b.len - (8i64 * i)) {
+        int64:w = 0i64;
+        int64:k = 0i64;
+        while ((k < 8i64) && ((8i64 * i) + k < b.len)) decreases (8i64 - k) { w = w | ((b[(8i64 * i) + k] => int64) << (8i64 * k)); k = k + 1i64; }
+        drop poke(r.s, raw ring_at(r, q.head + ENTRY_WORDS + i), w);
+        i = i + 1i64;
+    }
+    drop set(r.s, r.head, q.head + n);
+    pass true;
+};
+pub struct:Entry = { int64:kind; int64:bytes; int64:at; int64[6]:about; };      // kind 0 when there is none
+pub func:next_entry = Entry(Ring->:r) never fails {
+    Entry:e = Entry{ kind: 0i64, bytes: 0i64, at: 0i64, about: [] };
+    RingState:q = raw ring_state(r);
+    if (q.filled < ENTRY_WORDS) { pass e; }
+    int64:w = raw peek(r.s, raw ring_at(r, q.tail));
+    e.bytes = w >> 8i64;
+    if ((e.bytes < 0i64) || ((raw words_of(e.bytes)) > q.filled)) { pass e; }
+    e.kind = w & 255i64;
+    e.at = q.tail;
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) { e.about[i] = raw peek(r.s, raw ring_at(r, q.tail + 1i64 + i)); i = i + 1i64; }
+    pass e;
+};
+pub func:entry_bytes = NIL(Ring->:r, Entry->:e, List<uint8>->:out) never fails {
+    drop list_clear(out);
+    int64:i = 0i64;
+    while (i < e.bytes) decreases (e.bytes - i) {
+        int64:w = raw peek(r.s, raw ring_at(r, e.at + ENTRY_WORDS + (i >> 3i64)));
+        drop list_push(out, ((w >> (8i64 * (i & 7i64))) & 255i64) =>! uint8);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub func:drop_entry = NIL(Ring->:r, Entry->:e) never fails { drop set(r.s, r.tail, e.at + (raw words_of(e.bytes))); pass NIL; };
+
+// --- The clock page
+pub func:tell_clock = NIL(Shared:s, int64:at, ClockPage->:c) never fails {
+    int64:n = (raw get(s, at)) | 1i64;
+    drop set(s, at, n);
+    drop set(s, at + 1i64, c.ns);
+    drop set(s, at + 2i64, c.written);
+    drop set(s, at + 3i64, c.waiting);
+    drop set(s, at + 4i64, c.rate);
+    drop set(s, at, n + 1i64);
+    pass NIL;
+};
+pub struct:ClockRead = { bool:good; ClockPage:page; };
+pub func:read_clock = ClockRead(Shared:s, int64:at) never fails {
+    ClockRead:r = ClockRead{ good: false, page: ClockPage{ ns: 0i64, written: 0i64, waiting: 0i64, rate: 0i64 } };
+    int64:k = 0i64;
+    while (k < 8i64) decreases (8i64 - k) {
+        int64:n = raw get(s, at);
+        ClockPage:p = ClockPage{ ns: raw get(s, at + 1i64), written: raw get(s, at + 2i64), waiting: raw get(s, at + 3i64), rate: raw get(s, at + 4i64) };
+        if ((n != 0i64) && ((n & 1i64) == 0i64) && ((raw get(s, at)) == n)) { r.page = p; r.good = true; pass r; }
+        k = k + 1i64;
+    }
+    pass r;
+};
+// How many samples were heard at the time `now`: never more than were handed out
+pub func:heard_at = int64(ClockPage->:c, int64:now) pure never fails {
+    int64:since = raw between64(now - c.ns, 0i64, 10000000000i64);
+    pass (raw lower64(c.written, c.written - c.waiting + ((since * c.rate) / 1000000000i64)));
+};

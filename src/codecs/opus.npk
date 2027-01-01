@@ -1,0 +1,332 @@
+mod:opus;
+
+// Opus (RFC 6716, with the changes of RFC 8251): packets of up to 120 ms become sound at 48 kHz. A packet can be speech, music or both, and another kind than the one before; where they meet, one fades into the other. What a
+// packet says is never trusted: a broken one is refused, or heard as some noise.
+//
+// Follows libopus, Copyright 2001-2023 Xiph.Org and others; the conditions are in docs/OPUS-LICENSE.txt.
+use "../contracts/audio_types.npk".*;
+use "../dsp/fixed_math.npk".{power_of_two_q30};
+use "./opus_range.npk".*;
+use "./opus_silk.npk".*;
+use "./opus_celt.npk".*;
+
+pub fixed int64:OPUS_LONGEST = 5760i64;         // samples of a packet at 48 kHz
+
+// --- What a packet consists of
+pub struct:OpusPacket = {
+    AudioStatus:status;
+    int64:frames; int64:length;                 // how many, and of how many samples each
+    int64:channels; bool:speech; bool:music;
+    int64:rate; int64:bands;                    // of the speech in kHz, and how many bands the music has at most
+    int64[49]:at;                               // where each frame begins, and the last one ends
+    int64:used;                                 // all bytes of the packet
+};
+struct:SizeOf = { int64:size; int64:used; };        // used is 0 when there is none
+func:size_at = SizeOf(fixed uint8[]:b, int64:at, int64:stop) never fails {
+    if (at >= stop) { pass SizeOf{ size: 0i64, used: 0i64 }; }
+    int64:v = b[at] => int64;
+    if (v < 252i64) { pass SizeOf{ size: v, used: 1i64 }; }
+    if (at + 1i64 >= stop) { pass SizeOf{ size: 0i64, used: 0i64 }; }
+    pass SizeOf{ size: (4i64 * (b[at + 1i64] => int64)) + v, used: 2i64 };
+};
+// The packet that begins at `from`. When several streams share one, all but the last also say how long they are: that is `framed`. Without it, all bytes until `stop` belong to it.
+pub func:opus_packet = OpusPacket(fixed uint8[]:b, int64:from, int64:stop, bool:framed) never fails {
+    OpusPacket:p = OpusPacket{ status: AudioStatus.Damaged, frames: 0i64, length: 0i64, channels: 1i64, speech: false, music: false, rate: 0i64, bands: 21i64, at: [], used: 0i64 };
+    if ((from < 0i64) || (from >= stop) || (stop > b.len)) { pass p; }
+    int64:toc = b[from] => int64;
+    int64:kind = toc >> 3i64;
+    p.channels = 1i64 + ((toc >> 2i64) & 1i64);
+    if (kind < 12i64) {
+        p.speech = true;
+        p.length = is ((kind & 3i64) == 3i64) : 2880i64 : 480i64 << (kind & 3i64);
+        p.rate = 8i64 + (4i64 * (kind >> 2i64));
+        p.bands = is (kind < 4i64) : 13i64 : 17i64;
+    }
+    else if (kind < 16i64) { p.speech = true; p.music = true; p.length = 480i64 << (kind & 1i64); p.rate = 16i64; p.bands = is (kind < 14i64) : 19i64 : 21i64; }
+    else {
+        p.music = true;
+        p.length = 120i64 << (kind & 3i64);
+        int64:wide = (kind >> 2i64) & 3i64;
+        p.bands = is (wide == 0i64) : 13i64 : 15i64 + (2i64 * wide);
+    }
+    int64:at = from + 1i64;
+    int64:end_of_frames = stop;
+    int64:n = 1i64;
+    bool:alike = true;
+    int64[48]:sizes = [];
+    int64:i = 0i64;
+    pick (toc & 3i64) {
+        (0i64) { },
+        (1i64) { n = 2i64; },
+        (2i64) { n = 2i64; alike = false; },
+        (*) {
+            if (at >= stop) { pass p; }
+            int64:v = b[at] => int64;
+            at = at + 1i64;
+            n = v & 63i64;
+            if ((n == 0i64) || (n * p.length > OPUS_LONGEST)) { pass p; }
+            if ((v & 64i64) != 0i64) {
+                // Bytes that mean nothing, at the end
+                int64:more = 255i64;
+                while (more == 255i64) decreases (stop - at + 1i64) {
+                    if (at >= end_of_frames) { pass p; }
+                    more = b[at] => int64;
+                    at = at + 1i64;
+                    end_of_frames = end_of_frames - (is (more == 255i64) : 254i64 : more);
+                }
+            }
+            if (end_of_frames < at) { pass p; }
+            alike = ((v & 128i64) == 0i64);
+        }
+    }
+    int64:last = 0i64;
+    if (!alike) {
+        int64:sum = 0i64;
+        while (i < n - 1i64) decreases (n - i) {
+            SizeOf:s = raw size_at(b, at, end_of_frames);
+            at = at + s.used;
+            if ((s.used == 0i64) || (s.size > end_of_frames - at)) { pass p; }
+            sizes[i] = s.size;
+            sum = sum + s.size;
+            i = i + 1i64;
+        }
+        last = end_of_frames - at - sum;
+    }
+    if (framed) {
+        int64:room = is (alike) : end_of_frames - at : last;
+        SizeOf:s = raw size_at(b, at, end_of_frames);
+        at = at + s.used;
+        if ((s.used == 0i64) || (s.size + s.used > room)) { pass p; }
+        last = s.size;
+        if (alike && (last * n > end_of_frames - at)) { pass p; }
+    }
+    else if (alike) { last = (end_of_frames - at) / n; if (last * n != end_of_frames - at) { pass p; } }
+    if ((last < 0i64) || (last > 1275i64)) { pass p; }
+    sizes[n - 1i64] = last;
+    i = 0i64;
+    while (i < n) decreases (n - i) { if (alike) { sizes[i] = last; } p.at[i] = at; at = at + sizes[i]; i = i + 1i64; }
+    p.at[n] = at;
+    p.frames = n;
+    p.used = (at + (stop - end_of_frames)) - from;
+    p.status = AudioStatus.Ok;
+    pass p;
+};
+
+// How many samples a packet says it has, which its first two bytes tell. Packets of several streams begin with one of the first stream.
+pub func:opus_length = int64(fixed uint8[]:b, int64:from, int64:stop) never fails {
+    if ((from < 0i64) || (from >= stop) || (stop > b.len)) { pass 0i64; }
+    int64:toc = b[from] => int64;
+    int64:kind = toc >> 3i64;
+    int64:n = is (kind >= 16i64) : 120i64 << (kind & 3i64) : (is (kind >= 12i64) : 480i64 << (kind & 1i64) : (is ((kind & 3i64) == 3i64) : 2880i64 : 480i64 << (kind & 3i64)));
+    pick (toc & 3i64) {
+        (0i64) { },
+        (1i64, 2i64) { n = 2i64 * n; },
+        (*) { n = is (from + 1i64 < stop) : n * ((b[from + 1i64] => int64) & 63i64) : 0i64; }
+    }
+    pass (is (n <= OPUS_LONGEST) : n : 0i64);
+};
+
+// --- One stream
+#[derive(Copy)]
+enum:Kind = { None; Speech; Both; Music; };
+pub struct:OpusState = {
+    SpeechDecoder:voice;
+    CeltDecoder:music;
+    Kind:kind; Kind:before;                     // of the last packet, and of the last frame
+    bool:led_out;                               // whether the last frame of speech had some music at its end, so that music can follow
+    int64:rate; int64:bands; int64:channels; int64:length;
+    int64:said_rate; int64:said_channels; int64:heard_bands;        // of the last speech, and of the last music, that came
+    int64:proof;                            // where the range decoder was at the end of the last frame: an encoder knows this number, too
+    bool:mono;
+};
+pub struct:OpusDecoder = { OpusState:s; List<int64>:sound; List<int64>:said; List<int64>:next; List<int64>:more; List<int64>:before; };        // what it is, and room to work in
+// With `mono`, both channels are the same.
+pub func:opus_decoder = OpusDecoder(bool:mono) never fails { pass OpusDecoder{ s: raw opus_state(mono), sound: raw zeros(2i64 * OPUS_LONGEST), said: raw zeros(2i64 * OPUS_LONGEST), next: raw zeros(480i64), more: raw zeros(480i64), before: raw zeros(240i64) }; };
+func:opus_state = OpusState(bool:mono) never fails {
+    pass OpusState{ voice: raw speech_decoder(), music: raw celt_decoder(mono), kind: Kind.None, before: Kind.None, led_out: false, rate: 16i64, bands: 21i64, channels: 1i64, length: 120i64, said_rate: 16i64, said_channels: 1i64, heard_bands: 21i64, proof: 0i64, mono: mono };
+};
+// From one sound to another in 2.5 ms: into `out` at `at`, from `x` to `y`
+func:fade = NIL(OpusState->:d, fixed int64[]:x, fixed int64[]:y, int64[]:out) never fails {
+    int64:i = 0i64;
+    while (i < 120i64) decreases (120i64 - i) {
+        int64:w = (d.music.t.window[i] * d.music.t.window[i]) >> 24i64;
+        int64:c = 0i64;
+        while (c < 2i64) decreases (2i64 - c) { int64:k = (2i64 * i) + c; out[k] = (((w * y[k]) + ((16777216i64 - w) * x[k])) >> 24i64); c = c + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:log_of = int64(int64:n) pure never fails { pass (is (n >= 960i64) : 3i64 : (is (n >= 480i64) : 2i64 : (is (n >= 240i64) : 1i64 : 0i64))); };
+// n samples of speech, at least 10 ms, into `said`; what is more than n doesn't count
+func:read_speech = NIL(OpusState->:d, fixed uint8[]:b, RangeReader->:r, Heard:heard, int64:n, int64[]:said) never fails {
+    int64:at = 0i64;
+    int64:ms = raw higher64(10i64, n / 48i64);
+    while (at < n) decreases (n - at) {
+        int64:made = raw next_speech(@d.voice, b, r, heard, at == 0i64, d.said_channels, d.said_rate, ms, said[(2i64 * at)...said.len]);
+        if (made <= 0i64) { pass NIL; }
+        at = at + made;
+    }
+    pass NIL;
+};
+func:add_speech = NIL(fixed int64[]:said, int64[]:out) never fails {
+    int64:i = 0i64;
+    while (i < out.len) decreases (out.len - i) { out[i] = out[i] + (said[i] << 15i64); i = i + 1i64; }
+    pass NIL;
+};
+// Up to n samples for a frame that didn't come; the answer is how many
+func:lost_frame = int64(OpusState->:d, int64:n, int64[]:said, int64[]:out) never fails {
+    Kind:kind = is (d.led_out) : Kind.Music : d.before;
+    int64:m = raw lower64(raw lower64(n, d.length), 960i64);
+    m = is (m >= 960i64) : 960i64 : (is (m >= 480i64) : 480i64 : (is ((kind == Kind.Speech) || (m < 240i64)) : m : 240i64));
+    drop put_zeros(out[0i64...(2i64 * m)]);
+    if (kind == Kind.None) { pass m; }
+    if (kind != Kind.Speech) { drop celt_lost(@d.music, is (kind == Kind.Music) : 0i64 : 17i64, d.heard_bands, raw log_of(m), out[0i64...(2i64 * m)]); }
+    if (kind != Kind.Music) {
+        uint8[1]:nothing = [0u8];
+        RangeReader:r = raw range_reader(nothing[0i64...1i64], 0i64, 0i64);
+        drop read_speech(d, nothing[0i64...1i64], @r, Heard.Nothing, m, said);
+        drop add_speech(said, out[0i64...(2i64 * m)]);
+    }
+    d.before = kind;
+    d.led_out = false;
+    d.proof = 0i64;
+    pass m;
+};
+// A frame of n samples, from the bytes between `from` and `stop`
+func:one_frame = bool(OpusState->:d, fixed uint8[]:b, int64:from, int64:stop, int64:n, bool:spare_copy, int64[]:said, int64[]:next, int64[]:more, int64[]:before, int64[]:out) never fails {
+    if (stop - from <= 1i64) {
+        int64:at = 0i64;
+        while (at < n) decreases (n - at) { at = at + (raw lost_frame(d, n - at, said, out[(2i64 * at)...(2i64 * n)])); }
+        pass true;
+    }
+    RangeReader:r = raw range_reader(b, from, stop);
+    Kind:kind = d.kind;
+    // Music follows speech, or speech music, and nothing prepared it: what would have come next fades out
+    bool:fading = ((d.before != Kind.None) && (((kind == Kind.Music) && (d.before != Kind.Music) && !d.led_out) || ((kind != Kind.Music) && (d.before == Kind.Music))));
+    if (fading && (kind == Kind.Music)) { discard(raw lost_frame(d, raw lower64(240i64, n), said, next[0i64...480i64])); }
+    bool:good = true;
+    drop put_zeros(out[0i64...(2i64 * n)]);
+    if (kind != Kind.Music) {
+        if (d.before == Kind.Music) { d.voice = raw speech_decoder(); }
+        d.said_channels = d.channels;
+        d.said_rate = d.rate;
+        drop read_speech(d, b, @r, is (spare_copy) : Heard.TheCopy : Heard.All, n, said);
+    }
+    // At the end of a frame of speech there may be 5 ms of music, that lead to another kind
+    bool:extra = false;
+    bool:leads_in = false;
+    int64:end_of_frame = stop;
+    if (!spare_copy && (kind != Kind.Music) && ((raw bits_spent(@r)) + 17i64 + (is (kind == Kind.Both) : 20i64 : 0i64) <= 8i64 * (stop - from))) {
+        extra = is (kind == Kind.Both) : raw rare_bit(b, @r, 12i64) : true;
+        if (extra) {
+            leads_in = raw rare_bit(b, @r, 1i64);
+            int64:size = is (kind == Kind.Both) : (raw even_number(b, @r, 256i64)) + 2i64 : (stop - from) - (((raw bits_spent(@r)) + 7i64) >> 3i64);
+            end_of_frame = stop - size;
+            if (8i64 * (end_of_frame - from) < (raw bits_spent(@r))) { extra = false; end_of_frame = from; }
+            r.stop = end_of_frame;
+            r.next_back = end_of_frame;
+        }
+    }
+    if (extra) { fading = false; }
+    if (fading && (kind != Kind.Music)) { discard(raw lost_frame(d, raw lower64(240i64, n), said, next[0i64...480i64])); }
+    d.heard_bands = d.bands;
+    int64:proof = 0i64;
+    if (extra && leads_in) { good = raw extra_music(d, b, end_of_frame, stop, more[0i64...480i64]); proof = d.music.seed; }
+    if (kind != Kind.Speech) {
+        if ((kind != d.before) && (d.before != Kind.None) && !d.led_out) { drop celt_forget(@d.music); }
+        int64:first = is (kind == Kind.Music) : 0i64 : 17i64;
+        int64:m = raw lower64(n, 960i64);
+        if (spare_copy || (end_of_frame - from <= 1i64)) { drop celt_lost(@d.music, first, d.bands, raw log_of(m), out[0i64...(2i64 * m)]); }
+        else { good = (raw celt_frame(@d.music, b, @r, first, d.bands, d.channels, raw log_of(m), out[0i64...(2i64 * m)])) && good; }
+    }
+    else if ((d.before == Kind.Both) && !(extra && leads_in && d.led_out)) {
+        // The music above the speech ends
+        uint8[2]:silence = [255u8, 255u8];
+        RangeReader:q = raw range_reader(silence[0i64...2i64], 0i64, 2i64);
+        discard(raw celt_frame(@d.music, silence[0i64...2i64], @q, 0i64, d.bands, d.channels, 0i64, out[0i64...240i64]));
+    }
+    if (kind != Kind.Music) { drop add_speech(said, out[0i64...(2i64 * n)]); }
+    if (extra && !leads_in) {
+        drop celt_forget(@d.music);
+        good = (raw extra_music(d, b, end_of_frame, stop, more[0i64...480i64])) && good;
+        proof = d.music.seed;
+        drop copy_over(out[(2i64 * (n - 120i64))...(2i64 * n)], before[0i64...240i64]);
+        drop fade(d, before[0i64...240i64], more[240i64...480i64], out[(2i64 * (n - 120i64))...(2i64 * n)]);
+    }
+    if (extra && leads_in && ((d.before != Kind.Speech) || d.led_out)) {
+        drop copy_over(more[0i64...240i64], out[0i64...240i64]);
+        drop copy_over(out[240i64...480i64], before[0i64...240i64]);
+        drop fade(d, more[240i64...480i64], before[0i64...240i64], out[240i64...480i64]);
+    }
+    if (fading) {
+        if (n >= 240i64) {
+            drop copy_over(next[0i64...240i64], out[0i64...240i64]);
+            drop copy_over(out[240i64...480i64], before[0i64...240i64]);
+            drop fade(d, next[240i64...480i64], before[0i64...240i64], out[240i64...480i64]);
+        }
+        else { drop copy_over(out[0i64...240i64], before[0i64...240i64]); drop fade(d, next[0i64...240i64], before[0i64...240i64], out[0i64...240i64]); }
+    }
+    d.proof = is (end_of_frame - from <= 1i64) : 0i64 : r.width ^ proof;
+    d.before = kind;
+    d.led_out = extra && !leads_in;
+    pass good;
+};
+func:extra_music = bool(OpusState->:d, fixed uint8[]:b, int64:from, int64:stop, int64[]:out) never fails {
+    if (stop - from <= 1i64) { drop celt_lost(@d.music, 0i64, d.bands, 1i64, out); pass true; }
+    RangeReader:r = raw range_reader(b, from, stop);
+    pass (raw celt_frame(@d.music, b, @r, 0i64, d.bands, d.channels, 1i64, out));
+};
+func:put_out = NIL(bool:mono, fixed int64[]:x, List<int32>->:out) never fails {
+    int64:i = 0i64;
+    while (i + 1i64 < x.len) decreases (x.len - i) {
+        int64:a = x[i];
+        int64:c = x[i + 1i64];
+        if (mono) { a = (a + c) >> 1i64; c = a; }
+        drop list_push(out, (raw in_q30(a)) =>! int32);
+        drop list_push(out, (raw in_q30(c)) =>! int32);
+        i = i + 2i64;
+    }
+    pass NIL;
+};
+func:begin = NIL(OpusState->:d, OpusPacket->:p) never fails {
+    d.kind = is (p.speech && p.music) : Kind.Both : (is (p.speech) : Kind.Speech : Kind.Music);
+    d.bands = p.bands;
+    d.channels = p.channels;
+    d.length = p.length;
+    if (p.speech) { d.rate = p.rate; }
+    pass NIL;
+};
+// What a packet sounds like, behind what is in `out`: always two channels for each moment. False when it contradicts itself; there are samples for all of it all the same.
+pub func:opus_decode = bool(OpusDecoder->:d, fixed uint8[]:b, OpusPacket->:p, List<int32>->:out) never fails {
+    if (p.status != AudioStatus.Ok) { pass false; }
+    drop begin(@d.s, p);
+    bool:good = true;
+    int64:i = 0i64;
+    while (i < p.frames) decreases (p.frames - i) {
+        good = (raw one_frame(@d.s, b, p.at[i], p.at[i + 1i64], p.length, false, d.said[0i64...d.said.count], d.next[0i64...480i64], d.more[0i64...480i64], d.before[0i64...240i64], d.sound[0i64...(2i64 * p.length)])) && good;
+        drop put_out(d.s.mono, d.sound[0i64...(2i64 * p.length)], out);
+        i = i + 1i64;
+    }
+    pass good;
+};
+// n samples, a multiple of 120, of something that didn't come
+pub func:opus_lost = NIL(OpusDecoder->:d, int64:n, List<int32>->:out) never fails {
+    int64:at = 0i64;
+    int64:all = n - (n % 120i64);
+    while (at < all) decreases (all - at) {
+        int64:made = raw lost_frame(@d.s, all - at, d.said[0i64...d.said.count], d.sound[0i64...1920i64]);
+        drop put_out(d.s.mono, d.sound[0i64...(2i64 * made)], out);
+        at = at + made;
+    }
+    pass NIL;
+};
+// The same, when the packet behind it is here: speech may have a spare copy of what was before it. `d` has not to have seen this packet, which is decoded afterwards.
+pub func:opus_recover = NIL(OpusDecoder->:d, fixed uint8[]:b, OpusPacket->:p, int64:n, List<int32>->:out) never fails {
+    int64:all = n - (n % 120i64);
+    if ((p.status != AudioStatus.Ok) || (all < p.length) || !p.speech || (d.s.kind == Kind.Music)) { drop opus_lost(d, all, out); pass NIL; }
+    drop opus_lost(d, all - p.length, out);
+    drop begin(@d.s, p);
+    discard(raw one_frame(@d.s, b, p.at[0i64], p.at[1i64], p.length, true, d.said[0i64...d.said.count], d.next[0i64...480i64], d.more[0i64...480i64], d.before[0i64...240i64], d.sound[0i64...(2i64 * p.length)]));
+    drop put_out(d.s.mono, d.sound[0i64...(2i64 * p.length)], out);
+    pass NIL;
+};

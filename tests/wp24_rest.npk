@@ -1,0 +1,107 @@
+mod:wp24_rest;
+
+use "../src/api/npkaudio_api.npk".*;
+use "../src/contracts/shared.npk".{rest};
+use "../tools/files.npk".*;
+
+// An application that is silent most of the time: a sound at once, one after two seconds, and then two seconds later a stream that is paused, for two seconds too, and goes on. Meanwhile the engine sleeps whenever there is nothing
+// to play. Arguments: the way to the loudspeakers, the helper, and the card of ALSA. A line for each thing says when it was, in ms since the beginning, whether the engine slept just before, and how long it has been heard.
+func:number_in = int64(cstring:t) never fails {
+    string:s = string_from_bytes(t.ptr, t.len);
+    fixed uint8[]:b = string_bytes(s);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { v = (10i64 * v) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+func:tell_line = NIL(AudioEngine->:e, int64:began, int64:what) never fails {
+    EngineStatus:s = raw audio_status(e);
+    string:line = `&{what} &{(mono_now() - began) / 1000000i64} &{is (s.resting) : 1i64 : 0i64} &{raw audible_us(e)} &{s.backend =>! int64} &{s.gaps} &{s.restarts}`;
+    List<uint8>:o = raw list_init::<uint8>(128i64);
+    fixed uint8[]:b = string_bytes(line);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(@o, b[i]); i = i + 1i64; }
+    drop list_push(@o, 10u8);
+    discard(raw write_full(STDOUT, o[0i64...o.count]));
+    pass NIL;
+};
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 4i64) { exit 0i32; }
+    EngineConfig:c = raw engine_config(string_from_bytes(argv[2i64].ptr, argv[2i64].len), "npktest");
+    c.backend = raw backend_at(raw number_in(argv[1i64]));
+    c.card = raw number_in(argv[3i64]);
+    c.device = is (c.card == 31i64) : 31i64 : 0i64;
+    c.rest_after_ms = 500i64;
+    AudioEngine:e = raw audio_engine(@c);
+    int64:began = mono_now();
+    {
+        drop audio_mixer(raw audio_shared(@e));
+        drop audio_feeder(raw audio_shared(@e));
+        drop audio_control(raw audio_shared(@e));
+        // A second of a tone
+        List<int32>:x = raw list_init::<int32>(96000i64);
+        int64:i = 0i64;
+        while (i < 96000i64) decreases (96000i64 - i) { drop list_push(@x, ((raw sine_q60((((i / 2i64) % 96i64) << 32i64) / 96i64)) >> 32i64) =>! int32); i = i + 1i64; }
+        int64:sound = raw audio_load(@e, x[0i64...x.count]);
+        discard(raw audio_play(@e, sound, ONE_Q30, 0i64));
+        drop tell_line(@e, began, 1i64);
+        drop rest(2500000000i64);
+        drop tell_line(@e, began, 2i64);
+        // It can be told things in its sleep without waking up, and knows them when it does
+        discard(raw audio_master_gain(@e, ONE_Q30 / 2i64));
+        drop rest(200000000i64);
+        drop tell_line(@e, began, 3i64);
+        discard(raw audio_play(@e, sound, ONE_Q30, 0i64));
+        drop rest(300000000i64);
+        drop tell_line(@e, began, 4i64);
+        drop rest(2000000000i64);
+        drop tell_line(@e, began, 5i64);
+        AudioTrackInfo:t = AudioTrackInfo{ codec: AudioCodec.PcmS16, rate_hz: 48000i64, channels: 2i64, codec_private: buffer_new(0i64), form: PrivateForm.OggOrMatroska, delay_frames: 0i64, preroll_frames: 0i64 };
+        int64:stream = raw stream_open(@e, @t, 0i64);
+        drop stream_pause(@e, stream, true);
+        buffer:b = buffer_new(192000i64);
+        i = 0i64;
+        while (i < 96000i64) decreases (96000i64 - i) { int64:v = (x[i] => int64) >> 15i64; b[2i64 * i] = (v & 255i64) =>! uint8; b[(2i64 * i) + 1i64] = ((v >> 8i64) & 255i64) =>! uint8; i = i + 1i64; }
+        discard(raw stream_push(@e, stream, NO_TIME, 0i64, b[0i64...192000i64]));
+        discard(raw stream_end(@e, stream));
+        drop rest(1000000000i64);
+        drop tell_line(@e, began, 6i64);
+        drop stream_pause(@e, stream, false);
+        drop rest(500000000i64);
+        drop tell_line(@e, began, 7i64);
+        StreamState:q = raw stream_state(@e, stream);
+        int64:most = 2000i64;
+        while (!q.over && (most > 0i64)) decreases most { drop rest(1000000i64); q = raw stream_state(@e, stream); most = most - 1i64; }
+        drop tell_line(@e, began, is (q.over) : 8i64 : 99i64);
+        drop rest(1200000000i64);
+        drop tell_line(@e, began, 9i64);
+        drop audio_stop(@e);
+    }
+    drop tell_line(@e, began, 10i64);
+    drop audio_close(@e);
+    exit 0i32;
+};
+use "../src/dsp/fixed_math.npk".{sine_q60};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending) { exit 80i32; },
+        (EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError, BadPath) { exit 81i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

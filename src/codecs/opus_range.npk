@@ -1,0 +1,145 @@
+mod:opus_range;
+
+// The range decoder of Opus (RFC 6716, section 4.1): symbols come from the front of a frame, and bits that are as likely 0 as 1 from its end. Behind the end there are zeros. `b` is always all of the bytes; the reader knows where
+// its frame is in them.
+
+pub struct:RangeReader = {
+    int64:from; int64:stop;             // where the frame is, without the redundant frame that may follow
+    int64:next; int64:next_back;
+    int64:width; int64:value;           // both below 2^32
+    int64:step;                         // of the symbol that is being read
+    int64:last;                         // the byte whose lowest bit wasn't used yet
+    int64:window; int64:window_bits;    // bits from the end
+    int64:spent;                        // all bits so far, and a few more
+    bool:wrong;
+};
+func:front_byte = int64(fixed uint8[]:b, RangeReader->:r) never fails {
+    if ((r.next >= r.stop) || (r.next >= b.len) || (r.next < 0i64)) { pass 0i64; }
+    int64:v = b[r.next] => int64;
+    r.next = r.next + 1i64;
+    pass v;
+};
+func:back_byte = int64(fixed uint8[]:b, RangeReader->:r) never fails {
+    int64:at = r.next_back - 1i64;
+    if ((at < r.from) || (at >= b.len) || (at < 0i64)) { pass 0i64; }
+    r.next_back = at;
+    pass (b[at] => int64);
+};
+pub func:range_reader = RangeReader(fixed uint8[]:b, int64:from, int64:stop) never fails {
+    RangeReader:r = RangeReader{ from: from, stop: stop, next: from, next_back: stop, width: 128i64, value: 0i64, step: 1i64, last: 0i64, window: 0i64, window_bits: 0i64, spent: 9i64, wrong: false };
+    r.last = raw front_byte(b, @r);
+    r.value = 127i64 - (r.last >> 1i64);
+    drop refill(b, @r);
+    pass r;
+};
+func:refill = NIL(fixed uint8[]:b, RangeReader->:r) never fails {
+    while (r.width <= 8388608i64) decreases (8388609i64 - r.width) {
+        r.spent = r.spent + 8i64;
+        r.width = r.width << 8i64;
+        int64:v = raw front_byte(b, r);
+        int64:symbol = (((r.last << 8i64) | v) >> 1i64) & 255i64;
+        r.last = v;
+        r.value = ((r.value << 8i64) + (255i64 - symbol)) & 2147483647i64;
+    }
+    pass NIL;
+};
+// Which of `total` equally likely numbers comes next. `took` says then how much of them the symbol has.
+pub func:look_at = int64(RangeReader->:r, int64:total) never fails {
+    if (total < 1i64) { pass 0i64; }
+    r.step = r.width / total;
+    int64:step = r.step;
+    if (step < 1i64) { pass 0i64; }
+    int64:s = (r.value / step) + 1i64;
+    pass (total - (is (s < total) : s : total));
+};
+pub func:took = NIL(fixed uint8[]:b, RangeReader->:r, int64:low, int64:high, int64:total) never fails {
+    int64:s = r.step * (total - high);
+    r.value = r.value - s;
+    r.width = is (low > 0i64) : r.step * (high - low) : r.width - s;
+    drop refill(b, r);
+    pass NIL;
+};
+// A bit that is one once in 2^rare times.
+pub func:rare_bit = bool(fixed uint8[]:b, RangeReader->:r, int64:rare) never fails {
+    int64:s = r.width >> rare;
+    bool:one = (r.value < s);
+    if (one) { r.width = s; } else { r.value = r.value - s; r.width = r.width - s; }
+    drop refill(b, r);
+    pass one;
+};
+// A symbol whose distribution is given as parts of 2^bits: how likely a larger one is, for each. The last one is 0.
+pub func:symbol_of = int64(fixed uint8[]:b, RangeReader->:r, fixed int16[]:larger, int64:bits) never fails {
+    int64:step = r.width >> bits;
+    int64:before = r.width;
+    int64:k = 0i64;
+    while (k < larger.len) decreases (larger.len - k) {
+        int64:s = step * (larger[k] => int64);
+        if (r.value >= s) {
+            r.value = r.value - s;
+            r.width = before - s;
+            drop refill(b, r);
+            pass k;
+        }
+        before = s;
+        k = k + 1i64;
+    }
+    r.wrong = true;
+    pass 0i64;
+};
+// One symbol of the usual kind, out of 256.
+pub func:symbol = int64(fixed uint8[]:b, RangeReader->:r, fixed int16[]:larger) never fails { pass (raw symbol_of(b, r, larger, 8i64)); };
+// `n` bits from the end, up to 25.
+pub func:back_bits = int64(fixed uint8[]:b, RangeReader->:r, int64:n) never fails {
+    while (r.window_bits < n) decreases (n - r.window_bits) {
+        r.window = r.window | ((raw back_byte(b, r)) << r.window_bits);
+        r.window_bits = r.window_bits + 8i64;
+    }
+    int64:v = r.window & ((1i64 << n) - 1i64);
+    r.window = r.window >> n;
+    r.window_bits = r.window_bits - n;
+    r.spent = r.spent + n;
+    pass v;
+};
+// A number below `total`, all of which are as likely.
+pub func:even_number = int64(fixed uint8[]:b, RangeReader->:r, int64:total) never fails {
+    if (total < 2i64) { pass 0i64; }
+    int64:most = total - 1i64;
+    int64:bits = raw bits_of(most);
+    if (bits <= 8i64) {
+        int64:s = raw look_at(r, total);
+        drop took(b, r, s, s + 1i64, total);
+        pass s;
+    }
+    bits = bits - 8i64;
+    int64:some = (most >> bits) + 1i64;
+    int64:s = raw look_at(r, some);
+    drop took(b, r, s, s + 1i64, some);
+    int64:v = (s << bits) | (raw back_bits(b, r, bits));
+    if (v <= most) { pass v; }
+    r.wrong = true;
+    pass most;
+};
+// How many bits a number up to 2^32 has.
+pub func:bits_of = int64(int64:v) pure never fails {
+    int64:n = 0i64;
+    int64:x = v;
+    if (x >= 65536i64) { x = x >> 16i64; n = 16i64; }
+    if (x >= 256i64) { x = x >> 8i64; n = n + 8i64; }
+    if (x >= 16i64) { x = x >> 4i64; n = n + 4i64; }
+    if (x >= 4i64) { x = x >> 2i64; n = n + 2i64; }
+    if (x >= 2i64) { x = x >> 1i64; n = n + 1i64; }
+    pass n + (is (x > 0i64) : 1i64 : 0i64);
+};
+// How many bits were used, rounded up.
+pub func:bits_spent = int64(RangeReader->:r) never fails { pass r.spent - (raw bits_of(r.width)); };
+fixed int64[8]:EIGHTHS = [35733i64, 38967i64, 42495i64, 46340i64, 50535i64, 55109i64, 60097i64, 65535i64];
+// The same in eighths.
+pub func:eighths_spent = int64(RangeReader->:r) never fails {
+    int64:l = raw bits_of(r.width);
+    int64:v = r.width >> (is (l > 16i64) : l - 16i64 : 0i64);
+    int64:k = ((v >> 12i64) - 8i64) & 7i64;
+    if (v > EIGHTHS[k]) { k = k + 1i64; }
+    pass (8i64 * r.spent) - ((8i64 * l) + k);
+};
+// All that is left counts as used.
+pub func:spend_all = NIL(RangeReader->:r) never fails { r.spent = r.spent + (8i64 * (r.stop - r.from)) - (raw bits_spent(r)); pass NIL; };

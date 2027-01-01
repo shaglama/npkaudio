@@ -1,0 +1,218 @@
+mod:feeder;
+
+// Between an application that brings packets and the mixer that wants samples now: decodes ahead, as much as its ring has room for. It may take its time, for about a second of sound is always waiting.
+use "../contracts/audio_types.npk".*;
+use "../contracts/shared.npk".*;
+use "../codecs/wav.npk".{WavInfo, wav_decode};
+use "../codecs/flac.npk".*;
+use "../codecs/opus_streams.npk".*;
+use "../dsp/channels.npk".*;
+use "./engine_memory.npk".*;
+use "./to_mix.npk".*;
+
+#[derive(Copy)]
+enum:Form = { None; Pcm; Flac; Opus; };
+pub struct:StreamFeed = {
+    int64:number;
+    Form:form;
+    WavInfo:pcm; FlacInfo:flac; FlacDecoder:flac_decoder; OpusStreams:opus;
+    ToMix:mix;
+    int64:rate; int64:channels;
+    int64:delay;                                // samples at the beginning that nobody should hear, and after a jump those before the place
+    int64:preroll;
+    List<uint8>:bytes; List<int32>:decoded;
+    List<int32>:ready; int64:given;             // for the ring, and how much of it is there already
+    int64:origin;                               // which sample of the ring was the first that `mix` made
+    bool:ended;
+    int64:due;                                  // the time of the next sample, in microseconds
+    int64:aim;                                  // nothing before this time is heard after a jump
+};
+func:no_wav_info = WavInfo() never fails { pass WavInfo{ status: AudioStatus.NotThis, codec: AudioCodec.PcmS16, rate: 48000i64, channels: 2i64, block: 4i64, block_frames: 1i64, frames: 0i64, data_from: 0i64, data_bytes: 0i64, mask: 0i64 }; };
+func:no_opus = OpusStreams() never fails { uint8[1]:b = [0u8]; OpusHead:h = raw opus_head(b[0i64...1i64], PrivateForm.OggOrMatroska); h.streams = 0i64; pass (raw opus_streams(@h)); };
+pub func:stream_feed = StreamFeed(int64:number) never fails {
+    uint8[1]:b = [0u8];
+    Speakers:two = raw usual_speakers(2i64, ChannelOrder.Wave);
+    pass StreamFeed{ number: number, form: Form.None, pcm: raw no_wav_info(), flac: raw flac_open(b[0i64...1i64]), flac_decoder: raw flac_decoder(), opus: raw no_opus(), mix: raw to_mix(@two, 48000i64, 48000i64),
+        rate: 48000i64, channels: 2i64, delay: 0i64, preroll: 0i64, bytes: raw list_init::<uint8>(4096i64), decoded: raw list_init::<int32>(8192i64), ready: raw list_init::<int32>(8192i64), given: 0i64, origin: 0i64, ended: false, due: 0i64, aim: 0i64 };
+};
+func:codec_at = AudioCodec(int64:n) pure never fails {
+    pick (n) { (0i64) { pass AudioCodec.PcmU8; }, (1i64) { pass AudioCodec.PcmS16; }, (2i64) { pass AudioCodec.PcmS24; }, (3i64) { pass AudioCodec.PcmS32; }, (4i64) { pass AudioCodec.PcmF32; }, (5i64) { pass AudioCodec.PcmF64; },
+        (7i64) { pass AudioCodec.Flac; }, (8i64) { pass AudioCodec.Opus; }, (9i64) { pass AudioCodec.AacLc; }, (*) { pass AudioCodec.Adpcm; } }
+};
+pub func:number_of_codec = int64(AudioCodec:c) pure never fails { pass (c =>! int64); };
+// A new stream: what its first entry says
+func:begin_stream = AudioStatus(StreamFeed->:f, Shared:s, Entry->:e) never fails {
+    int64:mix_rate = raw get(s, W_RATE);
+    AudioCodec:codec = raw codec_at(e.about[0i64] & 255i64);
+    PrivateForm:form = is (((e.about[0i64] >> 8i64) & 255i64) == 1i64) : PrivateForm.Mp4 : PrivateForm.OggOrMatroska;
+    f.rate = e.about[1i64];
+    f.channels = e.about[2i64];
+    f.delay = e.about[3i64];
+    f.preroll = e.about[4i64];
+    f.due = e.about[5i64];
+    f.aim = f.due;
+    f.ended = false;
+    f.form = Form.None;
+    drop list_clear(@f.ready);
+    f.given = 0i64;
+    int64:n = f.bytes.count;
+    if (codec == AudioCodec.Opus) {
+        OpusHead:h = raw opus_head(f.bytes[0i64...n], form);
+        if ((h.status == AudioStatus.NotThis) && (n == 0i64) && (f.channels <= 2i64)) { h.status = AudioStatus.Ok; h.channels = f.channels; h.pairs = f.channels - 1i64; h.source[0i64] = 0i64; h.source[1i64] = 1i64; }
+        if (h.status != AudioStatus.Ok) { pass h.status; }
+        f.opus = raw opus_streams(@h);
+        f.rate = OPUS_RATE;
+        f.channels = h.channels;
+        if (f.delay < 0i64) { f.delay = h.delay; }
+        f.preroll = raw higher64(f.preroll, OPUS_PREROLL);
+        Speakers:p = raw opus_speakers(@h);
+        f.mix = raw to_mix(@p, f.rate, mix_rate);
+        f.form = Form.Opus;
+        pass AudioStatus.Ok;
+    }
+    f.delay = raw higher64(f.delay, 0i64);
+    if (codec == AudioCodec.Flac) {
+        f.flac = raw flac_open(f.bytes[0i64...n]);
+        if ((f.flac.status != AudioStatus.Ok) && (f.flac.status != AudioStatus.MoreBytes)) { pass f.flac.status; }
+        if (f.flac.rate == 0i64) { pass AudioStatus.Damaged; }
+        f.rate = f.flac.rate;
+        f.channels = f.flac.channels;
+        f.form = Form.Flac;
+    }
+    else {
+        int64:bytes = raw bytes_of_sample(codec);
+        if (bytes == 0i64) { pass AudioStatus.Unsupported; }
+        if ((f.channels < 1i64) || (f.channels > MOST_CHANNELS) || (f.rate < 4000i64) || (f.rate > 768000i64)) { pass AudioStatus.Damaged; }
+        f.pcm = raw no_wav_info();
+        f.pcm.status = AudioStatus.Ok;
+        f.pcm.codec = codec;
+        f.pcm.rate = f.rate;
+        f.pcm.channels = f.channels;
+        f.pcm.block = bytes * f.channels;
+        f.form = Form.Pcm;
+    }
+    Speakers:p = raw usual_speakers(f.channels, ChannelOrder.Wave);
+    f.mix = raw to_mix(@p, f.rate, mix_rate);
+    pass AudioStatus.Ok;
+};
+// Everything that waits is thrown away, and it goes on at another time
+func:jump = NIL(StreamFeed->:f, Shared:s, Entry->:e) never fails {
+    int64:at = raw stream_at(f.number);
+    Ring:r = raw pcm_ring(s, f.number);
+    drop list_clear(@f.ready);
+    f.given = 0i64;
+    f.ended = false;
+    // Packets may come from a little before the time that is wanted: a decoder needs some to get going
+    f.aim = e.about[1i64];
+    f.due = f.aim;
+    f.delay = 0i64;
+    if (f.form == Form.Opus) { drop opus_streams_reset(@f.opus); }
+    Speakers:p = is (f.form == Form.Opus) : (raw speakers_of_opus(f)) : (raw usual_speakers(f.channels, ChannelOrder.Wave));
+    f.mix = raw to_mix(@p, f.rate, raw get(s, W_RATE));
+    drop set(s, at + S_END, -1i64);
+    f.origin = raw get(s, r.head);
+    drop set(s, at + S_FROM, f.origin);
+    drop set(s, at + S_FLUSHED, e.about[0i64]);
+    pass NIL;
+};
+func:speakers_of_opus = Speakers(StreamFeed->:f) never fails { OpusHead:h = f.opus.head; pass (raw opus_speakers(@h)); };
+func:decode_packet = NIL(StreamFeed->:f, Shared:s, Entry->:e) never fails {
+    int64:at = raw stream_at(f.number);
+    int64:n = f.bytes.count;
+    AudioStatus:status = AudioStatus.Ok;
+    drop list_clear(@f.decoded);
+    pick (f.form) {
+        (Form.Pcm) { discard(raw wav_decode(@f.pcm, f.bytes[0i64...n], 4611686018427387904i64, @f.decoded)); },
+        (Form.Opus) {
+            if (n == 0i64) { drop opus_streams_lost(@f.opus, 0i64, @f.decoded); }
+            else {
+                status = raw opus_streams_decode(@f.opus, f.bytes[0i64...n], 0i64, n, @f.decoded);
+                if (f.decoded.count == 0i64) { drop opus_streams_lost(@f.opus, 0i64, @f.decoded); }
+            }
+        },
+        (Form.Flac) {
+            FlacFrame:r = raw flac_decode_frame(@f.flac_decoder, @f.flac, f.bytes[0i64...n], 0i64, @f.decoded);
+            status = r.status;
+            if ((r.status == AudioStatus.Ok) && (r.channels != f.channels)) { drop list_clear(@f.decoded); status = AudioStatus.Damaged; }
+            drop flac_to_q30(f.decoded[0i64...f.decoded.count], r.bits);
+        },
+        (*) { pass NIL; }
+    }
+    if (status != AudioStatus.Ok) { discard(raw add(s, at + S_BROKEN, 1i64)); }
+    int64:frames = f.decoded.count / (raw higher64(f.channels, 1i64));
+    // The packet says when it begins. Its own clock counts on when that is nearly the same: times in files are often rounded to a millisecond
+    int64:time = e.about[0i64];
+    if (time != NO_TIME) { int64:off = time - f.due; if ((off > 20000i64) || (off < -20000i64)) { f.due = time; } }
+    int64:from = raw lower64(f.delay, frames);
+    f.delay = f.delay - from;
+    int64:to = raw higher64(from, frames - (raw between64(e.about[1i64], 0i64, frames)));
+    if (f.due < f.aim) {
+        int64:early = raw lower64(to - from, (((f.aim - f.due) * f.rate) + 999999i64) / 1000000i64);
+        from = from + early;
+        f.due = f.due + ((early * 1000000i64) / f.rate);
+    }
+    if (from >= to) { pass NIL; }
+    // Which sample of the stream is heard at this time
+    int64:k = raw get(s, at + S_MARKS);
+    int64:m = at + S_MARK + (2i64 * (k & (MARKS - 1i64)));
+    drop set(s, m, f.origin + (raw mix_place(@f.mix)));
+    drop set(s, m + 1i64, f.due);
+    drop set(s, at + S_MARKS, k + 1i64);
+    drop add_to_mix(@f.mix, f.decoded[(from * f.channels)...(to * f.channels)], @f.ready);
+    f.due = f.due + (((to - from) * 1000000i64) / f.rate);
+    pass NIL;
+};
+pub fixed int64:NO_TIME = -4611686018427387904i64;          // for a packet that follows the one before
+// What is decoded goes to the ring, as much as it has room for. True when all of it is there
+func:hand_over = bool(StreamFeed->:f, Shared:s) never fails {
+    Ring:r = raw pcm_ring(s, f.number);
+    RingState:q = raw ring_state(@r);
+    int64:n = raw lower64((f.ready.count - f.given) / 2i64, q.free);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop poke(s, raw ring_at(@r, q.head + i), raw frame_of(f.ready[f.given + (2i64 * i)] => int64, f.ready[f.given + (2i64 * i) + 1i64] => int64)); i = i + 1i64; }
+    if (n > 0i64) { drop set(s, r.head, q.head + n); }
+    f.given = f.given + (2i64 * n);
+    if (f.given < f.ready.count) { pass false; }
+    drop list_clear(@f.ready);
+    f.given = 0i64;
+    pass true;
+};
+// As much as can be done now for a stream; true when something was done. Called again and again by the feeder's thread.
+pub func:feed = bool(StreamFeed->:f, Shared:s) never fails {
+    int64:at = raw stream_at(f.number);
+    Ring:r = raw packet_ring(s, f.number);
+    bool:flushing = ((raw get(s, at + S_FLUSHES)) != (raw get(s, at + S_FLUSHED)));
+    bool:done = false;
+    int64:turns = 0i64;
+    while (turns < 64i64) decreases (64i64 - turns) {
+        turns = turns + 1i64;
+        if (!flushing) {
+            if (!(raw hand_over(f, s))) { pass done; }
+            if (f.ended) { Ring:p = raw pcm_ring(s, f.number); drop set(s, at + S_END, raw get(s, p.head)); }
+        }
+        Entry:e = raw next_entry(@r);
+        if (e.kind == 0i64) { pass done; }
+        done = true;
+        // Packets in front of a jump aren't needed any more
+        if (flushing && (e.kind == ENTRY_PACKET)) { drop drop_entry(@r, @e); continue; }
+        drop entry_bytes(@r, @e, @f.bytes);
+        drop drop_entry(@r, @e);
+        pick (e.kind) {
+            (ENTRY_OPEN) {
+                // The rest of another stream that had this place before
+                Ring:p = raw pcm_ring(s, f.number);
+                f.origin = raw get(s, p.head);
+                drop set(s, at + S_FROM, f.origin);
+                drop set(s, at + S_END, -1i64);
+                AudioStatus:status = raw begin_stream(f, s, @e);
+                drop set(s, at + S_STATUS, status =>! int64);
+                if (status != AudioStatus.Ok) { f.form = Form.None; drop set(s, at + S_END, raw get(s, p.head)); }
+            },
+            (ENTRY_PACKET) { drop decode_packet(f, s, @e); },
+            (ENTRY_FLUSH) { drop jump(f, s, @e); flushing = ((raw get(s, at + S_FLUSHES)) != (raw get(s, at + S_FLUSHED))); },
+            (ENTRY_END) { drop finish_mix(@f.mix, @f.ready); f.ended = true; },
+            (*) { }
+        }
+    }
+    pass done;
+};

@@ -1,0 +1,7 @@
+# SHA-256, source, folder below ~/.cache/npkaudio/assets. tests/assets.py says how the sum is taken and fetches them.
+#
+# The files with which the IETF's CELLAR group tests decoders of FLAC (CC0), the conformance vectors of Opus (RFC 8251), and libopus (BSD), which tests/libopus.py builds without assembly:
+# what distributions ship goes on after a loss in another way
+6ff9bb26fbfb914379af4bef1d55a648c6a4d54603176a42e3f84174334ca68e  git+https://github.com/ietf-wg-cellar/flac-test-files@aa7b0c6cf32994c106ae517a08134c28a96ff5b2#  flac-tests
+6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55  https://opus-codec.org/static/testvectors/opus_testvectors-rfc8251.tar.gz  opus-vectors
+65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1  https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz  libopus

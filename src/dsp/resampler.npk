@@ -1,0 +1,158 @@
+mod:resampler;
+
+// Sound at another rate: every new sample is a sum of about 140 old ones, weighed by a sine that dies away under a Kaiser window (beta 10.1). What the lower rate can't say is gone by 100 dB, and up to 0.907 of what it can
+// say nothing is changed. Between two rates like 44,100 and 48,000 there are only so many places that a new sample can have between two old ones, and each has weights of its own; for all others the weights are
+// between those of 512 places.
+use "../contracts/audio_types.npk".*;
+use "./fixed_math.npk".*;
+
+fixed int64:WIDE = 70i64;                       // how many old samples on each side count, when the rate gets higher
+fixed int64:MOST_PLACES = 512i64;
+fixed int64:BETA_Q40 = 11105067440538i64;       // 10.1
+fixed int64:ONE_WEIGHT = 268435456i64;          // weights have 28 fractional bits
+
+pub struct:Resampler = {
+    AudioStatus:status;                         // Unsupported for rates that it doesn't know
+    int64:from; int64:to; int64:channels;
+    int64:up; int64:down;                       // both rates without what they have in common
+    int64:places; int64:taps;
+    List<int32>:weights;                        // `taps` for each place, and one place more
+    List<int32>:past;                           // old samples that count still, channel by channel for each moment
+    int64:at;                                   // of the next new sample: which old one is the first that counts
+    int64:part;                                 // and how far it is behind the middle one, in parts of `up`
+    int64:given; int64:made;                    // samples of each channel so far
+};
+func:common_part = int64(int64:a, int64:b) pure never fails {
+    int64:x = a;
+    int64:y = b;
+    while (y != 0i64) decreases y { int64:r = x % y; x = y; y = r; }
+    pass x;
+};
+// The first new sample is at the same moment as the first old one.
+pub func:new_resampler = Resampler(int64:from, int64:to, int64:channels) never fails {
+    bool:good = ((from >= 4000i64) && (from <= 768000i64) && (to >= 4000i64) && (to <= 768000i64) && (channels >= 1i64) && (channels <= MOST_CHANNELS));
+    int64:a = is (good) : from : 48000i64;
+    int64:b = is (good) : to : 48000i64;
+    int64:g = raw higher64(raw common_part(a, b), 1i64);
+    Resampler:r = Resampler{ status: is (good) : AudioStatus.Ok : AudioStatus.Unsupported, from: a, to: b, channels: is (good) : channels : 1i64, up: b / g, down: a / g, places: 0i64, taps: 0i64,
+                             weights: raw list_init::<int32>(1024i64), past: raw list_init::<int32>(4096i64), at: 0i64, part: 0i64, given: 0i64, made: 0i64 };
+    if (r.up == r.down) { pass move(r); }
+    r.places = raw lower64(r.up, MOST_PLACES);
+    // A lower rate needs a longer sum, as much longer as it is lower
+    int64:half = is (b >= a) : WIDE : ((WIDE * a) + b - 1i64) / b;
+    r.taps = 2i64 * half;
+    drop make_weights(@r, half);
+    int64:i = 0i64;
+    while (i < (half - 1i64) * r.channels) decreases (((half - 1i64) * r.channels) - i) { drop list_push(@r.past, 0i32); i = i + 1i64; }
+    pass move(r);
+};
+func:make_weights = NIL(Resampler->:r, int64:half) never fails {
+    // Half way between 0.907 and all of what the lower rate can say
+    int64:cut_q40 = 1048378418528i64;           // 0.9535
+    if (r.to < r.from) { cut_q40 = (((cut_q40 => int128) * (r.to => int128)) / (r.from => int128)) =>! int64; }
+    int128:over_bottom = (1i128 << 80i128) / ((raw bessel_i0_q40(BETA_Q40)) => int128);
+    int128:over_pi = 358385071201416i128;          // with 50 fractional bits
+    int64:p = 0i64;
+    while (p <= r.places) decreases (r.places + 1i64 - p) {
+        int64:first = r.weights.count;
+        int64:sum = 0i64;
+        int64:k = 0i64;
+        while (k < r.taps) decreases (r.taps - k) {
+            // How far this old sample is from the new one, with 40 fractional bits
+            int64:x = (((k - half + 1i64) << 40i64) - ((p << 40i64) / r.places));
+            int64:size = is (x < 0i64) : -x : x;
+            int64:w = 0i64;
+            if (size < (half << 40i64)) {
+                int64:q = size / half;                        // of the window
+                int64:root = raw root_of((1i128 << 80i128) - ((q => int128) * (q => int128)));
+                int64:window = raw bessel_i0_q40((((BETA_Q40 => int128) * (root => int128)) >> 40i128) =>! int64);
+                int64:cx = (((size => int128) * (cut_q40 => int128)) >> 40i128) =>! int64;
+                // sin(pi cx) / (pi cx) times cut
+                int128:v = cut_q40 => int128;
+                if (cx > 16i64) { v = ((((raw sine_q60(cx >> 9i64)) => int128) * over_pi) >> 70i128) * (cut_q40 => int128) / (cx => int128); }
+                w = ((((v * (window => int128)) >> 40i128) * over_bottom) >> 52i128) =>! int64;
+            }
+            sum = sum + w;
+            drop list_push(@r.weights, w =>! int32);
+            k = k + 1i64;
+        }
+        // Together they are one: a sound that doesn't move stays as it is
+        k = 0i64;
+        int64:left = ONE_WEIGHT;
+        while (k < r.taps) decreases (r.taps - k) {
+            int64:w = (((r.weights[first + k] => int64) * ONE_WEIGHT) + (sum / 2i64)) / sum;
+            left = left - w;
+            r.weights[first + k] = w =>! int32;
+            k = k + 1i64;
+        }
+        r.weights[first + half - 1i64] = ((r.weights[first + half - 1i64] => int64) + left) =>! int32;
+        p = p + 1i64;
+    }
+    pass NIL;
+};
+
+// Takes old samples, and puts the new ones that can be made now behind those in `out`.
+pub func:resample = NIL(Resampler->:r, fixed int32[]:samples, List<int32>->:out) never fails {
+    int64:n = samples.len / r.channels;
+    r.given = r.given + n;
+    int64:i = 0i64;
+    if (r.up == r.down) { while (i < n * r.channels) decreases ((n * r.channels) - i) { drop list_push(out, samples[i]); i = i + 1i64; } r.made = r.made + n; pass NIL; }
+    while (i < n * r.channels) decreases ((n * r.channels) - i) { drop list_push(@r.past, samples[i]); i = i + 1i64; }
+    drop make_new(r, out);
+    pass NIL;
+};
+// There are no more old samples: silence follows them, until as many new ones are there as belong to the time.
+pub func:finish_resampling = NIL(Resampler->:r, List<int32>->:out) never fails {
+    if (r.up == r.down) { pass NIL; }
+    int64:all = (((r.given => int128) * (r.up => int128) + (r.down => int128) - 1i128) / (r.down => int128)) =>! int64;
+    int64:i = 0i64;
+    while (i < r.taps * r.channels) decreases ((r.taps * r.channels) - i) { drop list_push(@r.past, 0i32); i = i + 1i64; }
+    int64:before = r.made;
+    int64:first = (<-out).count;
+    drop make_new(r, out);
+    if (r.made > all) { drop list_truncate(out, first + (r.channels * (raw higher64(all - before, 0i64)))); r.made = all; }
+    pass NIL;
+};
+func:make_new = NIL(Resampler->:r, List<int32>->:out) never fails {
+    int64:have = r.past.count / r.channels;
+    while (r.at + r.taps <= have) decreases (((have - r.at) * r.up) - r.part) {
+        int64:place = r.part;
+        int64:between = 0i64;
+        if (r.up > MOST_PLACES) {
+            int64:q = (r.part * MOST_PLACES * 65536i64) / r.up;
+            place = q >> 16i64;
+            between = q & 65535i64;
+        }
+        int64:c = 0i64;
+        while (c < r.channels) decreases (r.channels - c) {
+            int64:v = raw weigh(r.past[((r.at * r.channels) + c)...r.past.count], r.channels, r.weights[(place * r.taps)...((place + 1i64) * r.taps)]);
+            if (between != 0i64) {
+                int64:u = raw weigh(r.past[((r.at * r.channels) + c)...r.past.count], r.channels, r.weights[((place + 1i64) * r.taps)...((place + 2i64) * r.taps)]);
+                v = v + ((((u - v) >> 8i64) * between) >> 8i64);
+            }
+            drop list_push(out, (raw in_q30((v + 134217728i64) >> 28i64)) =>! int32);
+            c = c + 1i64;
+        }
+        r.made = r.made + 1i64;
+        r.part = r.part + r.down;
+        r.at = r.at + (r.part / r.up);
+        r.part = r.part % r.up;
+    }
+    // What doesn't count any more
+    if (r.at > 0i64) {
+        int64:gone = raw lower64(r.at, have) * r.channels;
+        int64:i = gone;
+        while (i < r.past.count) decreases (r.past.count - i) { r.past[i - gone] = r.past[i]; i = i + 1i64; }
+        drop list_truncate(@r.past, r.past.count - gone);
+        r.at = r.at - (gone / r.channels);
+    }
+    pass NIL;
+};
+// The sum of the products of samples, one of every `step`, and weights. It has 58 fractional bits, and fits: all weights together are below 4.
+func:weigh = int64(fixed int32[]:x, int64:step, fixed int32[]:w) never fails {
+    if ((step < 1i64) || (x.len < ((w.len - 1i64) * step) + 1i64)) { pass 0i64; }
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { sum = sum + ((x[i * step] => int64) * (w[i] => int64)); i = i + 1i64; }
+    pass sum;
+};

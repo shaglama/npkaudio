@@ -1,0 +1,117 @@
+mod:filters;
+
+// What a voice goes through for every sample: its loudness, its place between two loudspeakers, and filters. Nothing here can trap, wait, or ask for memory.
+use "../contracts/audio_types.npk".*;
+use "./fixed_math.npk".*;
+
+pub fixed int64:MOST_GAIN = 17179869184i64;         // 16.0, which is 24 dB
+
+// --- Loudness that changes without a click: along a line
+#[derive(Copy)]
+pub struct:GainRamp = { int64:now; int64:step; int64:aim; int64:left; };        // `now` and `step` have 46 fractional bits, `aim` has 30
+pub func:steady_gain = GainRamp(int64:gain_q30) pure never fails { int64:g = raw between64(gain_q30, 0i64, MOST_GAIN); pass GainRamp{ now: g << 16i64, step: 0i64, aim: g, left: 0i64 }; };
+// From where it is to `gain_q30` within so many frames.
+pub func:ramp_to = NIL(GainRamp->:r, int64:gain_q30, int64:frames) never fails {
+    int64:g = raw between64(gain_q30, 0i64, MOST_GAIN);
+    int64:n = raw between64(frames, 1i64, 16777216i64);
+    r.aim = g;
+    r.step = ((g << 16i64) - r.now) / n;
+    r.left = n;
+    pass NIL;
+};
+pub func:next_gain = int64(GainRamp->:r) never fails {
+    if (r.left > 0i64) {
+        r.left = r.left - 1i64;
+        r.now = is (r.left == 0i64) : r.aim << 16i64 : r.now + r.step;
+    }
+    pass r.now >> 16i64;
+};
+// A sample times a gain. Both have 30 fractional bits. Not held within what a sample can say: the sum of all voices is.
+pub func:louder = int64(int64:x, int64:gain_q30) pure never fails { pass (((((x => int128) *% (gain_q30 => int128)) +% 536870912i128) >> 30i128) =>! int64); };
+
+// How loud each of two loudspeakers is for a place between them, -1 to 1 with 30 fractional bits: together always as loud. In the middle both have 0.7071.
+#[derive(Copy)]
+pub struct:TwoGains = { int64:left; int64:right; };
+pub func:pan_gains = TwoGains(int64:pan_q30) pure never fails {
+    int64:turn = ((raw between64(pan_q30, -ONE_Q30, ONE_Q30)) + ONE_Q30) >> 1i64;      // a quarter of a turn from one side to the other
+    pass TwoGains{ left: (raw cosine_q60(turn)) >> 30i64, right: (raw sine_q60(turn)) >> 30i64 };
+};
+
+// --- Filters of second order, after Robert Bristow-Johnson's cookbook
+#[derive(Copy)]
+pub enum:FilterKind = { LowPass; HighPass; BandPass; Notch; Peak; LowShelf; HighShelf; };
+// b have 56 fractional bits, and a have 60. A filter for 20 Hz at 48,000 is made of numbers that differ from 1 by a few millionths, and what it says is a hundred thousand times what it is off by.
+#[derive(Copy)]
+pub struct:Biquad = { int64:b0; int64:b1; int64:b2; int64:a1; int64:a2; };
+pub fixed Biquad:NO_FILTER = Biquad{ b0: 72057594037927936i64, b1: 0i64, b2: 0i64, a1: 0i64, a2: 0i64 };
+// What one channel remembers, with 86 fractional bits.
+#[derive(Copy)]
+pub struct:BiquadPast = { int128:one; int128:two; };
+pub fixed BiquadPast:FROM_SILENCE = BiquadPast{ one: 0i128, two: 0i128 };
+
+func:part_of = int64(int128:n, int128:d, int128:bits) pure never fails {
+    if (d < 1i128) { pass 0i64; }              // it never is
+    int128:q = (n << bits) / d;
+    int128:most = 4611686018427387903i128;
+    pass (is (q > most) : most : (is (q < -most) : -most : q)) =>! int64;
+};
+func:product = int128(int128:a, int128:b) pure never fails { pass (((a >> 1i128) * (b >> 1i128)) >> 58i128); };      // both with 60 fractional bits, and below 64
+// `q_q16` is how narrow it is, 0.1 to 100, and `db_q16` how much louder or softer, up to 24 dB, where the kind has that. The frequency is held between 10 Hz and 0.49 of the rate.
+pub func:make_biquad = Biquad(FilterKind:kind, int64:rate, int64:hertz_q16, int64:q_q16, int64:db_q16) never fails {
+    int64:r = raw between64(rate, 1000i64, 1048575i64);
+    int64:f = raw between64(hertz_q16, 655360i64, (r * 65536i64 * 49i64) / 100i64);
+    int64:turn = (f << 16i64) / r;
+    int128:c = (raw cosine_q60(turn)) => int128;
+    int128:s = (raw sine_q60(turn)) => int128;
+    int128:q = (raw between64(q_q16, 6554i64, 6553600i64)) => int128;
+    int128:alpha = (s << 15i128) / q;
+    int128:one = ONE_Q60 => int128;
+    int128:a = ((raw gain_of_db((raw between64(db_q16, -1572864i64, 1572864i64)) / 2i64)) => int128) << 30i128;             // 10^(dB / 40)
+    int128:b0 = one;
+    int128:b1 = -2i128 * c;
+    int128:b2 = one;
+    int128:a0 = one + alpha;
+    int128:a1 = -2i128 * c;
+    int128:a2 = one - alpha;
+    pick (kind) {
+        (FilterKind.LowPass) { b1 = one - c; b0 = b1 / 2i128; b2 = b0; },
+        (FilterKind.HighPass) { b1 = -(one + c); b0 = -b1 / 2i128; b2 = b0; },
+        (FilterKind.BandPass) { b0 = alpha; b1 = 0i128; b2 = -alpha; },
+        (FilterKind.Notch) { },
+        (FilterKind.Peak) {
+            int128:up = raw product(alpha, a);
+            int128:down = (raw part_of(alpha, a, 60i128)) => int128;
+            b0 = one + up;
+            b2 = one - up;
+            a0 = one + down;
+            a2 = one - down;
+        },
+        (*) {
+            // 2 sqrt(A) alpha
+            int128:w = 2i128 * (raw product((raw root_of(a << 60i128)) => int128, alpha));
+            int128:sign = is (kind == FilterKind.LowShelf) : 1i128 : -1i128;
+            int128:k = sign * c;
+            int128:plus = a + one;
+            int128:minus = a - one;
+            b0 = raw product(a, plus - (raw product(minus, k)) + w);
+            b1 = sign * 2i128 * (raw product(a, minus - (raw product(plus, k))));
+            b2 = raw product(a, plus - (raw product(minus, k)) - w);
+            a0 = plus + (raw product(minus, k)) + w;
+            a1 = sign * -2i128 * (minus + (raw product(plus, k)));
+            a2 = plus + (raw product(minus, k)) - w;
+        }
+    }
+    pass Biquad{ b0: raw part_of(b0, a0, 56i128), b1: raw part_of(b1, a0, 56i128), b2: raw part_of(b2, a0, 56i128), a1: raw part_of(a1, a0, 60i128), a2: raw part_of(a2, a0, 60i128) };
+};
+
+// One sample of one channel.
+pub func:filtered = int64(Biquad->:f, BiquadPast->:p, int64:sample) never fails {
+    int128:x = (raw in_q30(sample)) => int128;
+    int128:v = (((f.b0 => int128) * x) + p.one) >> 26i128;
+    // Held below 4, with 60 fractional bits
+    int128:most = 4611686018427387903i128;
+    int128:y = is (v > most) : most : (is (v < -most) : -most : v);
+    p.one = ((f.b1 => int128) * x) - (((f.a1 => int128) * y) >> 34i128) + p.two;
+    p.two = ((f.b2 => int128) * x) - (((f.a2 => int128) * y) >> 34i128);
+    pass (raw in_q30(((y + 536870912i128) >> 30i128) =>! int64));
+};

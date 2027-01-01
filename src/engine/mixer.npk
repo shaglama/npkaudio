@@ -1,0 +1,253 @@
+mod:mixer;
+
+// The sum of everything that is heard. It is made by a thread that must never be late: nothing here waits, asks for memory, or can trap. The same program makes the same sound on every machine, to the last bit.
+use "../contracts/audio_types.npk".*;
+use "../contracts/shared.npk".*;
+use "../dsp/filters.npk".*;
+use "../dsp/limiter.npk".*;
+use "./engine_memory.npk".*;
+
+fixed int64:SOFT = 240i64;                      // how many samples a beginning and an end take, so that they don't click
+fixed int64:ONE_STEP = 4294967296i64;
+pub fixed int64:MOST_AT_ONCE = 1024i64;
+
+#[derive(Copy)]
+struct:Voice = {
+    int64:number;                               // 0 when nothing plays
+    Shared:sound;                               // one word for each sample
+    int64:at; int64:step;                       // where it is and how far it goes, with 32 fractional bits
+    int64:times;                                // how often it is still to begin again; -1 for ever
+    GainRamp:left; GainRamp:right;
+    int64:gain; int64:place;
+    bool:ending;
+};
+pub struct:Mixer = {
+    Shared:s;
+    Ring:commands; Ring:retired;
+    List<Voice>:voices;
+    GainRamp[4]:streams;
+    bool[4]:hungry;                             // whether a stream had nothing when it should have
+    GainRamp:master; int64:master_gain; bool:muted;
+    Limiter:limiter;
+    int64:made;                                 // samples so far
+    int64:still;                                // how many of them, up to now, in which nothing played
+};
+func:quiet_voice = Voice() never fails {
+    pass Voice{ number: 0i64, sound: Shared{ address: 0i64, count: 0i64 }, at: 0i64, step: ONE_STEP, times: 0i64, left: raw steady_gain(0i64), right: raw steady_gain(0i64), gain: 0i64, place: 0i64, ending: false };
+};
+pub func:mixer = Mixer(Shared:s) never fails {
+    GainRamp:z = raw steady_gain(0i64);
+    Mixer:m = Mixer{ s: s, commands: raw command_ring(s), retired: raw retired_ring(s), voices: raw list_init::<Voice>(MOST_VOICES), streams: [z, z, z, z], hungry: [true, true, true, true], master: raw steady_gain(ONE_Q30), master_gain: ONE_Q30, muted: false,
+                     limiter: raw new_limiter(raw get(s, W_RATE), -65536i64), made: 0i64, still: 0i64 };
+    int64:i = 0i64;
+    while (i < MOST_VOICES) decreases (MOST_VOICES - i) { drop list_push(@m.voices, raw quiet_voice()); i = i + 1i64; }
+    pass move(m);
+};
+
+func:aim_voice = NIL(Voice->:v, int64:frames) never fails {
+    TwoGains:g = raw pan_gains(v.place);
+    // In the middle both loudspeakers have all of it: a sound with two channels stays as it is
+    int64:l = is (v.place == 0i64) : ONE_Q30 : raw between64(((g.left * 1518500250i64) + 536870912i64) >> 30i64, 0i64, ONE_Q30);
+    int64:r = is (v.place == 0i64) : ONE_Q30 : raw between64(((g.right * 1518500250i64) + 536870912i64) >> 30i64, 0i64, ONE_Q30);
+    drop ramp_to(@v.left, is (v.ending) : 0i64 : raw louder(l, v.gain), frames);
+    drop ramp_to(@v.right, is (v.ending) : 0i64 : raw louder(r, v.gain), frames);
+    pass NIL;
+};
+func:retire = NIL(Mixer->:m, int64:k) never fails {
+    int64[1]:w = [m.voices[k].number];
+    // The application has room for as many as it has started
+    discard(raw ring_put(@m.retired, w[0i64...1i64]));
+    m.voices[k] = raw quiet_voice();
+    pass NIL;
+};
+func:obey = NIL(Mixer->:m, fixed int64[]:w) never fails {
+    int64:k = 0i64;
+    pick (raw command_of(w[0i64])) {
+        (Command.Play) {
+            while ((k < MOST_VOICES) && (raw plays(m, k))) decreases (MOST_VOICES - k) { k = k + 1i64; }
+            if (k == MOST_VOICES) { int64[1]:n = [w[1i64]]; discard(raw ring_put(@m.retired, n[0i64...1i64])); pass NIL; }
+            Voice:v = raw quiet_voice();
+            v.number = w[1i64];
+            v.sound = Shared{ address: w[2i64], count: w[3i64] };
+            v.gain = w[4i64];
+            v.place = w[5i64];
+            v.step = raw between64(w[6i64], ONE_STEP / 16i64, 16i64 * ONE_STEP);
+            v.times = w[7i64];
+            // Its own beginning is part of a sound: only what begins loudly is made softer, in a moment
+            drop aim_voice(@v, 1i64);
+            m.voices[k] = v;
+        },
+        (Command.StopAll) { while (k < MOST_VOICES) decreases (MOST_VOICES - k) { if (raw plays(m, k)) { m.voices[k].ending = true; drop aim_voice(@m.voices[k], SOFT); } k = k + 1i64; } },
+        (Command.Master) { m.master_gain = raw between64(w[1i64], 0i64, MOST_GAIN); drop ramp_to(@m.master, is (m.muted) : 0i64 : m.master_gain, SOFT); },
+        (Command.Mute) { m.muted = (w[1i64] != 0i64); drop ramp_to(@m.master, is (m.muted) : 0i64 : m.master_gain, SOFT); },
+        (Command.Stop, Command.VoiceGain, Command.VoicePlace) {
+            while (k < MOST_VOICES) decreases (MOST_VOICES - k) {
+                if ((raw plays(m, k)) && (raw has_number(m, k, w[1i64]))) {
+                    if (w[0i64] == 2i64) { m.voices[k].ending = true; }
+                    if (w[0i64] == 4i64) { m.voices[k].gain = raw between64(w[2i64], 0i64, MOST_GAIN); }
+                    if (w[0i64] == 5i64) { m.voices[k].place = w[2i64]; }
+                    drop aim_voice(@m.voices[k], SOFT);
+                }
+                k = k + 1i64;
+            }
+        },
+        (*) { }
+    }
+    pass NIL;
+};
+func:plays = bool(Mixer->:m, int64:k) never fails { pass m.voices[k].number != 0i64; };
+func:has_number = bool(Mixer->:m, int64:k, int64:n) never fails { pass m.voices[k].number == n; };
+
+// Between four samples: a curve through the middle two that leaves each as it comes
+func:between_four = int64(int64:a, int64:b, int64:c, int64:d, int64:t) pure never fails {
+    // t has 20 fractional bits, and the samples 30
+    int64:c1 = (c - a) >> 1i64;
+    int64:c2 = a - ((5i64 * b) >> 1i64) + (2i64 * c) - (d >> 1i64);
+    int64:c3 = ((d - a) >> 1i64) + ((3i64 * (b - c)) >> 1i64);
+    pass b + (((((((c3 * t) >> 20i64) + c2) * t >> 20i64) + c1) * t) >> 20i64);
+};
+func:sample_at = int64(Voice->:v, int64:i) never fails {
+    int64:n = v.sound.count;
+    int64:k = i;
+    if ((v.times != 0i64) && (n > 0i64)) { k = k % n; if (k < 0i64) { k = k + n; } }
+    pass (raw peek(v.sound, k));
+};
+// Adds a voice; false when it is over
+func:add_voice = bool(Voice->:v, int64[]:left, int64[]:right) never fails {
+    int64:n = v.sound.count;
+    int64:i = 0i64;
+    while (i < left.len) decreases (left.len - i) {
+        int64:k = v.at >> 32i64;
+        if (k >= n) {
+            // A very short and fast one may begin again more than once within a sample
+            int64:turns = k / (raw higher64(n, 1i64));
+            if ((n <= 0i64) || ((v.times >= 0i64) && (turns > v.times))) { pass false; }
+            if (v.times > 0i64) { v.times = v.times - turns; }
+            v.at = v.at - ((turns * n) << 32i64);
+            k = v.at >> 32i64;
+        }
+        int64:w = raw peek(v.sound, k);
+        int64:l = raw left_of(w);
+        int64:r = raw right_of(w);
+        int64:t = (v.at & 4294967295i64) >> 12i64;
+        if (t != 0i64) {
+            int64:a = raw sample_at(v, k - 1i64);
+            int64:c = raw sample_at(v, k + 1i64);
+            int64:d = raw sample_at(v, k + 2i64);
+            l = raw between_four(raw left_of(a), l, raw left_of(c), raw left_of(d), t);
+            r = raw between_four(raw right_of(a), r, raw right_of(c), raw right_of(d), t);
+        }
+        left[i] = left[i] + (raw louder(l, raw next_gain(@v.left)));
+        right[i] = right[i] + (raw louder(r, raw next_gain(@v.right)));
+        v.at = v.at + v.step;
+        i = i + 1i64;
+    }
+    pass !v.ending || (v.left.left > 0i64);
+};
+func:add_stream = NIL(Mixer->:m, int64:k, int64[]:left, int64[]:right) never fails {
+    int64:at = raw stream_at(k);
+    if ((raw get(m.s, at + S_OPEN)) == 0i64) { m.streams[k] = raw steady_gain(0i64); m.hungry[k] = true; pass NIL; }
+    Ring:r = raw pcm_ring(m.s, k);
+    RingState:q = raw ring_state(@r);
+    // What was thrown away isn't heard, either
+    int64:from = raw get(m.s, at + S_FROM);
+    if ((from > q.tail) && (from <= q.head)) { q.tail = from; q.filled = q.head - from; drop set(m.s, r.tail, from); m.streams[k] = raw steady_gain(0i64); }
+    bool:flushing = ((raw get(m.s, at + S_FLUSHES)) != (raw get(m.s, at + S_FLUSHED)));
+    int64:aim = is (((raw get(m.s, at + S_PAUSED)) != 0i64) || flushing) : 0i64 : raw between64(raw get(m.s, at + S_GAIN), 0i64, MOST_GAIN);
+    if ((aim == 0i64) && (m.streams[k].aim == 0i64) && (m.streams[k].left == 0i64) && ((raw get(m.s, at + S_GAIN)) != 0i64)) { pass NIL; }
+    int64:n = raw lower64(q.filled, left.len);
+    int64:last = raw get(m.s, at + S_END);
+    bool:over_soon = ((last >= 0i64) && (q.tail + n >= last));
+    if (n < left.len) {
+        if (!over_soon) {
+            if (!m.hungry[k]) { discard(raw add(m.s, at + S_GAPS, 1i64)); }
+            m.hungry[k] = true;
+            aim = 0i64;
+        }
+    }
+    else { m.hungry[k] = false; }
+    // After a gap it waits until there is enough to go on with
+    if (m.hungry[k] && (n < left.len) && !over_soon && (m.streams[k].aim == 0i64)) { pass NIL; }
+    if (n == 0i64) { pass NIL; }
+    if (m.streams[k].aim != aim) { drop ramp_to(@m.streams[k], aim, raw lower64(SOFT, n)); }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:w = raw peek(m.s, raw ring_at(@r, q.tail + i));
+        int64:g = raw next_gain(@m.streams[k]);
+        left[i] = left[i] + (raw louder(raw left_of(w), g));
+        right[i] = right[i] + (raw louder(raw right_of(w), g));
+        i = i + 1i64;
+    }
+    drop set(m.s, r.tail, q.tail + n);
+    m.still = 0i64;
+    // So that the clock can tell which of its samples is heard
+    int64:step = raw get(m.s, at + S_STEPS);
+    int64:h = at + S_HISTORY + (3i64 * (step & (HISTORY - 1i64)));
+    drop set(m.s, h, m.made);
+    drop set(m.s, h + 1i64, q.tail);
+    drop set(m.s, h + 2i64, n);
+    drop set(m.s, at + S_STEPS, step + 1i64);
+    pass NIL;
+};
+pub func:take_commands = NIL(Mixer->:m) never fails {
+    int64[8]:w = [];
+    int64:k = 0i64;
+    while (k < 256i64) decreases (256i64 - k) {
+        if ((raw ring_take(@m.commands, w[0i64...8i64])) < COMMAND_WORDS) { break; }
+        drop obey(m, w[0i64...8i64]);
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+// For a mixer that sleeps: does what it was told, and says whether there is something to play now, `n` samples at once.
+pub func:has_work = bool(Mixer->:m, int64:n) never fails {
+    drop take_commands(m);
+    // Nobody hears how the loudness gets where it should be
+    m.master = raw steady_gain(m.master.aim);
+    int64:k = 0i64;
+    while (k < MOST_VOICES) decreases (MOST_VOICES - k) { if (raw plays(m, k)) { pass true; } k = k + 1i64; }
+    k = 0i64;
+    while (k < MOST_STREAMS) decreases (MOST_STREAMS - k) { if (raw stream_is_ready(m, k, n)) { pass true; } k = k + 1i64; }
+    pass false;
+};
+// Whether add_stream would take something
+func:stream_is_ready = bool(Mixer->:m, int64:k, int64:n) never fails {
+    int64:at = raw stream_at(k);
+    if (((raw get(m.s, at + S_OPEN)) == 0i64) || ((raw get(m.s, at + S_PAUSED)) != 0i64) || ((raw get(m.s, at + S_FLUSHES)) != (raw get(m.s, at + S_FLUSHED)))) { pass false; }
+    Ring:r = raw pcm_ring(m.s, k);
+    RingState:q = raw ring_state(@r);
+    int64:from = raw get(m.s, at + S_FROM);
+    if ((from > q.tail) && (from <= q.head)) { q.tail = from; q.filled = q.head - from; }
+    int64:some = raw lower64(q.filled, n);
+    int64:last = raw get(m.s, at + S_END);
+    pass (some > 0i64) && ((some == n) || ((last >= 0i64) && (q.tail + some >= last)));
+};
+// The next `out.len` samples, up to 1,024, as words. `left` and `right` are room for as many.
+pub func:mix = NIL(Mixer->:m, int64[]:left, int64[]:right, int64[]:out) never fails {
+    int64:n = out.len;
+    if ((left.len < n) || (right.len < n)) { pass NIL; }
+    drop take_commands(m);
+    m.still = (m.still + n) & 1152921504606846975i64;
+    int64:k = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { left[i] = 0i64; right[i] = 0i64; i = i + 1i64; }
+    k = 0i64;
+    while (k < MOST_VOICES) decreases (MOST_VOICES - k) {
+        if (raw plays(m, k)) { m.still = 0i64; if (!(raw add_voice(@m.voices[k], left[0i64...n], right[0i64...n]))) { drop retire(m, k); } }
+        k = k + 1i64;
+    }
+    k = 0i64;
+    while (k < MOST_STREAMS) decreases (MOST_STREAMS - k) { drop add_stream(m, k, left[0i64...n], right[0i64...n]); k = k + 1i64; }
+    m.limiter.least = ONE_Q30;
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:g = raw next_gain(@m.master);
+        TwoSamples:q = raw limited(@m.limiter, raw louder(raw between64(left[i], -137438953472i64, 137438953472i64), g), raw louder(raw between64(right[i], -137438953472i64, 137438953472i64), g));
+        out[i] = raw frame_of(q.left, q.right);
+        if (out[i] != 0i64) { m.still = 0i64; }
+        i = i + 1i64;
+    }
+    m.made = m.made + n;
+    drop set(m.s, W_QUIETEST, m.limiter.least);
+    pass NIL;
+};

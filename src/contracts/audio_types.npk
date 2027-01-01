@@ -1,0 +1,90 @@
+mod:audio_types;
+
+// What all of the library has in common. A sample is an int32 with 30 fractional bits (Q30): 1.0 is as loud as a file can say, and there is room for twice that. Channels take turns, the left one first.
+
+pub fixed int64:ONE_Q30 = 1073741824i64;
+pub fixed int64:MOST_Q30 = 2147483647i64;
+pub fixed int64:LEAST_Q30 = -2147483648i64;
+pub fixed int64:MOST_CHANNELS = 8i64;
+
+// What became of something that was to be read. Nothing here fails: a file may hold anything.
+#[derive(Copy)]
+pub enum:AudioStatus = {
+    Ok;
+    End;                        // there is nothing more
+    MoreBytes;                  // it goes on behind the bytes that were given
+    NotThis;                    // it is something else
+    Damaged;                    // it contradicts itself, or a checksum is wrong
+    Unsupported;                // it may be good, but isn't known here
+    TooLarge;                   // more than the caller, or this library, wants to have
+};
+
+#[derive(Copy)]
+pub enum:AudioCodec = { PcmU8; PcmS16; PcmS24; PcmS32; PcmF32; PcmF64; Adpcm; Flac; Opus; AacLc; };
+pub func:bytes_of_sample = int64(AudioCodec:c) pure never fails {
+    pick (c) { (AudioCodec.PcmU8) { pass 1i64; }, (AudioCodec.PcmS16) { pass 2i64; }, (AudioCodec.PcmS24) { pass 3i64; }, (AudioCodec.PcmS32, AudioCodec.PcmF32) { pass 4i64; }, (AudioCodec.PcmF64) { pass 8i64; }, (*) { pass 0i64; } }
+};
+
+// How the bytes that describe a track are written: as in an Ogg or Matroska file, or as in an MP4 file, where numbers of Opus have their high byte first.
+#[derive(Copy)]
+pub enum:PrivateForm = { OggOrMatroska; Mp4; };
+
+// What a demuxer knows of a track.
+pub struct:AudioTrackInfo = {
+    AudioCodec:codec;
+    int64:rate_hz;
+    int64:channels;
+    buffer:codec_private;       // OpusHead or dOps, the metadata of a FLAC file, or an AudioSpecificConfig
+    PrivateForm:form;
+    int64:delay_frames;         // at the beginning, that nobody should hear
+    int64:preroll_frames;       // that have to be decoded before a place that one goes to
+};
+
+pub func:in_q30 = int64(int64:v) pure never fails { pass (is (v > MOST_Q30) : MOST_Q30 : (is (v < LEAST_Q30) : LEAST_Q30 : v)); };
+pub func:lower64 = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+pub func:higher64 = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+// In steps, so that NIKOS sees what is left of it after each.
+pub func:between64 = int64(int64:v, int64:low, int64:high) pure never fails {
+    int64:r = v;
+    if (r < low) { r = low; }
+    if (r > high) { r = high; }
+    pass r;
+};
+
+// A sample of `bits` bits, 1 to 32, as Q30.
+pub func:q30_of = int64(int64:v, int64:bits) pure never fails {
+    int64:up = 31i64 - bits;
+    pass (is (up >= 0i64) : v << (raw higher64(up, 0i64)) : v >> 1i64);
+};
+
+// n zeros, for what is too large to be a value
+pub func:zeros = List<int64>(int64:n) never fails {
+    List<int64>:l = raw list_init::<int64>(raw higher64(n, 1i64));
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@l, 0i64); i = i + 1i64; }
+    pass move(l);
+};
+pub func:put_zeros = NIL(int64[]:x) never fails { int64:i = 0i64; while (i < x.len) decreases (x.len - i) { x[i] = 0i64; i = i + 1i64; } pass NIL; };
+pub func:copy_over = NIL(fixed int64[]:from, int64[]:to) never fails {
+    int64:n = raw lower64(from.len, to.len);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { to[i] = from[i]; i = i + 1i64; }
+    pass NIL;
+};
+
+// --- The engine
+#[derive(Copy)]
+pub enum:AudioBackend = {
+    Auto;                       // PipeWire where there is one, or else the hardware itself, or else nothing that is heard
+    PipeWire;
+    Alsa;
+    Silent;                     // as long as it would take, but nobody hears it
+    Offline;                    // no threads at all: audio_render makes sound when it is asked
+};
+pub func:backend_at = AudioBackend(int64:n) pure never fails {
+    pick (n) { (1i64) { pass AudioBackend.PipeWire; }, (2i64) { pass AudioBackend.Alsa; }, (3i64) { pass AudioBackend.Silent; }, (4i64) { pass AudioBackend.Offline; }, (*) { pass AudioBackend.Auto; } }
+};
+// Whether the thread that mixes runs before all others
+#[derive(Copy)]
+pub enum:RealTimeGrant = { Ordinary; Nicer; First; };
+pub func:grant_at = RealTimeGrant(int64:n) pure never fails { pick (n) { (1i64) { pass RealTimeGrant.Nicer; }, (2i64) { pass RealTimeGrant.First; }, (*) { pass RealTimeGrant.Ordinary; } } };

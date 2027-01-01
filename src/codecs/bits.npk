@@ -1,0 +1,77 @@
+mod:bits;
+
+// Bits of a file, the highest of each byte first. Behind the end there are zeros, and `ran_out` says that some were read.
+
+#[derive(Copy)]
+pub struct:BitReader = { int64:next; int64:stop; uint64:held; int64:count; };        // `count` bits are in the upper part of `held`
+
+pub func:bits_from = BitReader(int64:from, int64:stop) pure never fails { pass BitReader{ next: from, stop: stop, held: 0u64, count: 0i64 }; };
+
+pub func:fill_bits = NIL(fixed uint8[]:b, BitReader->:r) never fails {
+    while (r.count <= 56i64) decreases (64i64 - r.count) {
+        uint64:v = is ((r.next < r.stop) && (r.next < b.len) && (r.next >= 0i64)) : b[r.next] => uint64 : 0u64;
+        r.held = r.held | (v << ((56i64 - r.count) =>! uint64));
+        r.count = r.count + 8i64;
+        r.next = r.next + 1i64;
+    }
+    pass NIL;
+};
+// The next n bits, 0 to 56, as a number.
+pub func:take_bits = int64(fixed uint8[]:b, BitReader->:r, int64:n) never fails {
+    if ((n <= 0i64) || (n > 56i64)) { pass 0i64; }
+    if (r.count < n) { drop fill_bits(b, r); }
+    int64:v = (r.held >> ((64i64 - n) =>! uint64)) =>! int64;
+    r.held = r.held << (n =>! uint64);
+    r.count = r.count - n;
+    pass v;
+};
+// The same as a number with a sign.
+pub func:take_signed = int64(fixed uint8[]:b, BitReader->:r, int64:n) never fails {
+    int64:v = raw take_bits(b, r, n);
+    if ((n <= 0i64) || (n > 56i64)) { pass 0i64; }
+    pass (is ((v >> (n - 1i64)) == 0i64) : v : v - (1i64 << n));
+};
+// How many zeros come before the next one, which is read, too. -1 when there are more than `most`, or no one comes any more.
+pub func:take_zeros = int64(fixed uint8[]:b, BitReader->:r, int64:most) never fails {
+    int64:n = 0i64;
+    while (n <= most) decreases (most + 1i64 - n) {
+        if (r.count < 32i64) { if (r.next > r.stop + 8i64) { pass -1i64; } drop fill_bits(b, r); }
+        uint64:h = r.held;
+        if ((h >> 32u64) == 0u64) { r.held = h << 32u64; r.count = r.count - 32i64; n = n + 32i64; continue; }
+        int64:k = 0i64;
+        if ((h >> 48u64) == 0u64) { h = h << 16u64; k = 16i64; }
+        if ((h >> 56u64) == 0u64) { h = h << 8u64; k = k + 8i64; }
+        if ((h >> 60u64) == 0u64) { h = h << 4u64; k = k + 4i64; }
+        if ((h >> 62u64) == 0u64) { h = h << 2u64; k = k + 2i64; }
+        if ((h >> 63u64) == 0u64) { h = h << 1u64; k = k + 1i64; }
+        r.held = h << 1u64;
+        r.count = r.count - k - 1i64;
+        n = n + k;
+        pass (is (n <= most) : n : -1i64);
+    }
+    pass -1i64;
+};
+pub func:bit_place = int64(BitReader->:r) never fails { pass (8i64 * r.next) - r.count; };
+// To the beginning of a byte, whose place comes back.
+pub func:to_byte = int64(BitReader->:r) never fails {
+    int64:odd = r.count & 7i64;
+    r.held = r.held << (odd =>! uint64);
+    r.count = r.count - odd;
+    pass r.next - (r.count >> 3i64);
+};
+pub func:ran_out = bool(BitReader->:r) never fails { pass (raw bit_place(r)) > 8i64 * r.stop; };
+
+// --- Writing them
+pub struct:BitWriter = { List<uint8>:bytes; uint64:held; int64:count; };        // `count` bits, below 8, are in the lower part of `held`
+pub func:bit_writer = BitWriter() never fails { pass BitWriter{ bytes: raw list_init::<uint8>(256i64), held: 0u64, count: 0i64 }; };
+pub func:put_bits = NIL(BitWriter->:w, int64:v, int64:n) never fails {
+    if ((n <= 0i64) || (n > 48i64)) { pass NIL; }
+    w.held = (w.held << (n =>! uint64)) | ((v =>! uint64) & ((1u64 << (n =>! uint64)) -% 1u64));
+    w.count = w.count + n;
+    while (w.count >= 8i64) decreases w.count {
+        w.count = w.count - 8i64;
+        drop list_push(@w.bytes, ((w.held >> (w.count =>! uint64)) & 255u64) =>! uint8);
+    }
+    pass NIL;
+};
+pub func:put_to_byte = NIL(BitWriter->:w) never fails { if (w.count > 0i64) { drop put_bits(w, 0i64, 8i64 - w.count); } pass NIL; };

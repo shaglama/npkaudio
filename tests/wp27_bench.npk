@@ -1,0 +1,75 @@
+mod:wp27_bench;
+
+use "../src/api/npkaudio_api.npk".*;
+use "../tools/files.npk".*;
+
+// How long things take, in nanoseconds for a second of sound: reading the file that the first argument names, and mixing. Without one, the samples of all earcons go to the output.
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) {
+        Earcon[7]:all = [Earcon.Done, Earcon.Failed, Earcon.Warning, Earcon.Message, Earcon.Chosen, Earcon.Toggled, Earcon.Error];
+        int64:k = 0i64;
+        while (k < 7i64) decreases (7i64 - k) {
+            List<int32>:x = raw earcon(all[k], 48000i64);
+            buffer:b = buffer_new(8i64 + (4i64 * x.count));
+            int64:i = 0i64;
+            while (i < 8i64) decreases (8i64 - i) { b[i] = ((x.count >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+            i = 0i64;
+            while (i < 4i64 * x.count) decreases ((4i64 * x.count) - i) { b[8i64 + i] = (((x[i >> 2i64] => int64) >> (8i64 * (i & 3i64))) & 255i64) =>! uint8; i = i + 1i64; }
+            discard(raw write_full(STDOUT, b[0i64...b.len]));
+            k = k + 1i64;
+        }
+        exit 0i32;
+    }
+    FileBytes:file = raw load_file(string_from_bytes(argv[1i64].ptr, argv[1i64].len));
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    AudioFile:f = raw audio_open(b);
+    List<int32>:out = raw list_init::<int32>(1048576i64);
+    int64:began = mono_now();
+    int64:left = 1000000i64;
+    while (left > 0i64) decreases left { left = left - 1i64; if ((raw audio_read(@f, b, @out)) == AudioStatus.End) { break; } }
+    int64:took = mono_now() - began;
+    int64:read = (took * 1000i64) / ((out.count * 1000i64) / (f.channels * f.rate));
+    // A mix of 64 voices, and one of nothing
+    EngineConfig:c = raw engine_config("", "");
+    AudioEngine:e = raw audio_engine(@c);
+    OfflineMixer:m = raw offline_mixer(@e);
+    List<int32>:x = raw list_init::<int32>(960000i64);
+    while (x.count < 960000i64) decreases (960000i64 - x.count) { drop list_push(@x, 1000i32); }
+    int64:sound = raw audio_load(@e, x[0i64...x.count]);
+    drop list_clear(@out);
+    began = mono_now();
+    drop audio_render(@e, @m, 480000i64, @out);
+    int64:nothing = (mono_now() - began) / 10i64;
+    int64:v = 0i64;
+    while (v < 64i64) decreases (64i64 - v) { discard(raw audio_play(@e, sound, 10000000i64 * (v + 1i64), 0i64)); v = v + 1i64; }
+    began = mono_now();
+    drop audio_render(@e, @m, 480000i64, @out);
+    int64:full = (mono_now() - began) / 10i64;
+    // Samples near nothing take as long as loud ones: there is no floating point here
+    string:line = `&{read} &{nothing} &{full}`;
+    discard(raw write_full(STDOUT, string_bytes(line)));
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending) { exit 80i32; },
+        (EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError, BadPath) { exit 81i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

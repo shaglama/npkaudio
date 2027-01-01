@@ -1,0 +1,607 @@
+mod:opus_celt;
+
+// CELT: from the bits of a frame to sound (RFC 6716, section 4.3), and something that goes on in the same way when a frame is lost. The sound has 16 fractional bits, where 32768 is full scale, and is within a small part of
+// the last bit of what libopus makes with floating point.
+//
+// Follows libopus, Copyright 2001-2023 Xiph.Org and others; the conditions are in docs/OPUS-LICENSE.txt.
+use "../contracts/audio_types.npk".*;
+use "../dsp/fixed_math.npk".{sine_q60, cosine_q60};
+use "./opus_range.npk".*;
+use "./opus_tables.npk".*;
+use "./opus_bands.npk".*;
+use "./opus_conceal.npk".*;
+
+fixed int64:KEPT = 2048i64;                     // samples that are remembered for each channel
+fixed int64:LAP = 120i64;                       // of two frames
+fixed int64:WINDOW = 2168i64;
+fixed int64:ROOM = 6008i64;                     // for four more frames
+fixed int64:LOUDEST = 137438953472i64;          // 64 times as loud as a file can say
+
+// Numbers that are used for every frame
+pub struct:CeltTables = {
+    List<int64>:window;                         // 120, with 24 fractional bits
+    List<int64>:cosines; List<int64>:sines;     // of k / 480 of a turn, with 26
+    List<int64>:c; List<int64>:s;               // of (k + 1/8) / 240, 480, 960 and 1920 of a turn: 60, 120, 240 and 480 of them
+};
+pub func:celt_tables = CeltTables() never fails {
+    CeltTables:t = CeltTables{ window: raw zeros(120i64), cosines: raw zeros(480i64), sines: raw zeros(480i64), c: raw zeros(900i64), s: raw zeros(900i64) };
+    int64:i = 0i64;
+    while (i < 120i64) decreases (120i64 - i) {
+        // sin(pi/2 sin^2(pi (i + 1/2) / 240)), whose square and that of its mirror image are one together
+        int64:v = raw sine_q60(((2i64 * i + 1i64) << 32i64) / 960i64);
+        int64:q = (((v => int128) * (v => int128)) >> 90i128) =>! int64;
+        t.window[i] = ((raw sine_q60(q)) + 34359738368i64) >> 36i64;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 480i64) decreases (480i64 - i) {
+        t.cosines[i] = ((raw cosine_q60((i << 32i64) / 480i64)) + 8589934592i64) >> 34i64;
+        t.sines[i] = ((raw sine_q60((i << 32i64) / 480i64)) + 8589934592i64) >> 34i64;
+        i = i + 1i64;
+    }
+    int64:n = 60i64;
+    int64:at = 0i64;
+    while (n <= 480i64) decreases (481i64 - n) {
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            int64:turn = (((8i64 * i) + 1i64) << 32i64) / (32i64 * n);
+            t.c[at + i] = ((raw cosine_q60(turn)) + 8589934592i64) >> 34i64;
+            t.s[at + i] = ((raw sine_q60(turn)) + 8589934592i64) >> 34i64;
+            i = i + 1i64;
+        }
+        at = at + n;
+        n = 2i64 * n;
+    }
+    pass move(t);
+};
+
+// --- A Fourier transform of 60, 120, 240 or 480 complex numbers, in passes of 2 to 5
+fixed int64:HALF_UNIT = 33554432i64;
+fixed int64:UNIT_BITS = 26i64;
+// One pass: `done` is the product of the passes before, `p` what this one does, and both together with `rest` all of it. From `x` to `y`; real parts have even places.
+func:fourier_pass = NIL(CeltTables->:t, fixed int64[]:x, int64[]:y, int64:done, int64:p, int64:rest) never fails {
+    int64:step = 480i64 / (done * p);
+    int64:j = 0i64;
+    while (j < done) decreases (done - j) {
+        int64[8]:w = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+        int64:k = 1i64;
+        while (k < p) decreases (p - k) { int64:at = (k * j * step) % 480i64; w[(2i64 * k) - 2i64] = t.cosines[at]; w[(2i64 * k) - 1i64] = t.sines[at]; k = k + 1i64; }
+        fixed int64[]:from = x[(2i64 * j * p * rest)...(2i64 * (j + 1i64) * p * rest)];
+        pick (p) {
+            (4i64) { drop pass4(from, y, 2i64 * j * rest, 2i64 * done * rest, rest, w[0i64...8i64], j == 0i64); },
+            (2i64) { drop pass2(from, y, 2i64 * j * rest, 2i64 * done * rest, rest, w[0i64...8i64]); },
+            (3i64) { drop pass3(from, y, 2i64 * j * rest, 2i64 * done * rest, rest, w[0i64...8i64]); },
+            (*) { drop pass5(from, y, 2i64 * j * rest, 2i64 * done * rest, rest, w[0i64...8i64]); }
+        }
+        j = j + 1i64;
+    }
+    pass NIL;
+};
+// (re + i im) (c - i s)
+func:real_of = int64(int64:re, int64:im, int64:c, int64:s) pure never fails { pass ((re *% c) +% (im *% s) +% HALF_UNIT) >> UNIT_BITS; };
+func:imag_of = int64(int64:re, int64:im, int64:c, int64:s) pure never fails { pass ((im *% c) -% (re *% s) +% HALF_UNIT) >> UNIT_BITS; };
+func:pass2 = NIL(fixed int64[]:x, int64[]:y, int64:to, int64:apart, int64:rest, fixed int64[]:w) never fails {
+    int64:k = 0i64;
+    while (k < rest) decreases (rest - k) {
+        int64:at = 2i64 * k;
+        int64:br = x[at + (2i64 * rest)];
+        int64:bi = x[at + (2i64 * rest) + 1i64];
+        int64:r = raw real_of(br, bi, w[0i64], w[1i64]);
+        int64:i = raw imag_of(br, bi, w[0i64], w[1i64]);
+        y[to + at] = x[at] + r;
+        y[to + at + 1i64] = x[at + 1i64] + i;
+        y[to + apart + at] = x[at] - r;
+        y[to + apart + at + 1i64] = x[at + 1i64] - i;
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+func:pass4 = NIL(fixed int64[]:x, int64[]:y, int64:to, int64:apart, int64:rest, fixed int64[]:w, bool:plain) never fails {
+    int64:k = 0i64;
+    int64:m = 2i64 * rest;
+    while (k < rest) decreases (rest - k) {
+        int64:at = 2i64 * k;
+        int64:ar = x[at];
+        int64:ai = x[at + 1i64];
+        int64:br = x[at + m];
+        int64:bi = x[at + m + 1i64];
+        int64:cr = x[at + (2i64 * m)];
+        int64:ci = x[at + (2i64 * m) + 1i64];
+        int64:dr = x[at + (3i64 * m)];
+        int64:di = x[at + (3i64 * m) + 1i64];
+        if (!plain) {
+            int64:v = raw real_of(br, bi, w[0i64], w[1i64]);
+            bi = raw imag_of(br, bi, w[0i64], w[1i64]);
+            br = v;
+            v = raw real_of(cr, ci, w[2i64], w[3i64]);
+            ci = raw imag_of(cr, ci, w[2i64], w[3i64]);
+            cr = v;
+            v = raw real_of(dr, di, w[4i64], w[5i64]);
+            di = raw imag_of(dr, di, w[4i64], w[5i64]);
+            dr = v;
+        }
+        int64:pr = ar + cr; int64:pi = ai + ci;
+        int64:qr = ar - cr; int64:qi = ai - ci;
+        int64:rr = br + dr; int64:ri = bi + di;
+        int64:sr = br - dr; int64:si = bi - di;
+        y[to + at] = pr + rr;
+        y[to + at + 1i64] = pi + ri;
+        y[to + apart + at] = qr + si;
+        y[to + apart + at + 1i64] = qi - sr;
+        y[to + (2i64 * apart) + at] = pr - rr;
+        y[to + (2i64 * apart) + at + 1i64] = pi - ri;
+        y[to + (3i64 * apart) + at] = qr - si;
+        y[to + (3i64 * apart) + at + 1i64] = qi + sr;
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+fixed int64:SINE_THIRD = 58117980i64;           // sin(2 pi / 3)
+func:pass3 = NIL(fixed int64[]:x, int64[]:y, int64:to, int64:apart, int64:rest, fixed int64[]:w) never fails {
+    int64:k = 0i64;
+    int64:m = 2i64 * rest;
+    while (k < rest) decreases (rest - k) {
+        int64:at = 2i64 * k;
+        int64:br = raw real_of(x[at + m], x[at + m + 1i64], w[0i64], w[1i64]);
+        int64:bi = raw imag_of(x[at + m], x[at + m + 1i64], w[0i64], w[1i64]);
+        int64:cr = raw real_of(x[at + (2i64 * m)], x[at + (2i64 * m) + 1i64], w[2i64], w[3i64]);
+        int64:ci = raw imag_of(x[at + (2i64 * m)], x[at + (2i64 * m) + 1i64], w[2i64], w[3i64]);
+        int64:pr = br + cr; int64:pi = bi + ci;
+        int64:qr = (((br - cr) * SINE_THIRD) + HALF_UNIT) >> UNIT_BITS;
+        int64:qi = (((bi - ci) * SINE_THIRD) + HALF_UNIT) >> UNIT_BITS;
+        int64:hr = x[at] - (pr >> 1i64);
+        int64:hi = x[at + 1i64] - (pi >> 1i64);
+        y[to + at] = x[at] + pr;
+        y[to + at + 1i64] = x[at + 1i64] + pi;
+        y[to + apart + at] = hr + qi;
+        y[to + apart + at + 1i64] = hi - qr;
+        y[to + (2i64 * apart) + at] = hr - qi;
+        y[to + (2i64 * apart) + at + 1i64] = hi + qr;
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+fixed int64:COSINE_1 = 20737779i64;             // of a fifth of a turn, and of two
+fixed int64:COSINE_2 = -54292211i64;
+fixed int64:SINE_1 = 63824344i64;
+fixed int64:SINE_2 = 39445614i64;
+func:pass5 = NIL(fixed int64[]:x, int64[]:y, int64:to, int64:apart, int64:rest, fixed int64[]:w) never fails {
+    int64:k = 0i64;
+    int64:m = 2i64 * rest;
+    while (k < rest) decreases (rest - k) {
+        int64:at = 2i64 * k;
+        int64:br = raw real_of(x[at + m], x[at + m + 1i64], w[0i64], w[1i64]);
+        int64:bi = raw imag_of(x[at + m], x[at + m + 1i64], w[0i64], w[1i64]);
+        int64:cr = raw real_of(x[at + (2i64 * m)], x[at + (2i64 * m) + 1i64], w[2i64], w[3i64]);
+        int64:ci = raw imag_of(x[at + (2i64 * m)], x[at + (2i64 * m) + 1i64], w[2i64], w[3i64]);
+        int64:dr = raw real_of(x[at + (3i64 * m)], x[at + (3i64 * m) + 1i64], w[4i64], w[5i64]);
+        int64:di = raw imag_of(x[at + (3i64 * m)], x[at + (3i64 * m) + 1i64], w[4i64], w[5i64]);
+        int64:er = raw real_of(x[at + (4i64 * m)], x[at + (4i64 * m) + 1i64], w[6i64], w[7i64]);
+        int64:ei = raw imag_of(x[at + (4i64 * m)], x[at + (4i64 * m) + 1i64], w[6i64], w[7i64]);
+        int64:pr = br + er; int64:pi = bi + ei; int64:qr = br - er; int64:qi = bi - ei;
+        int64:rr = cr + dr; int64:ri = ci + di; int64:sr = cr - dr; int64:si = ci - di;
+        int64:ur = x[at] + (((pr * COSINE_1) + (rr * COSINE_2) + HALF_UNIT) >> UNIT_BITS);
+        int64:ui = x[at + 1i64] + (((pi * COSINE_1) + (ri * COSINE_2) + HALF_UNIT) >> UNIT_BITS);
+        int64:vr = ((qr * SINE_1) + (sr * SINE_2) + HALF_UNIT) >> UNIT_BITS;
+        int64:vi = ((qi * SINE_1) + (si * SINE_2) + HALF_UNIT) >> UNIT_BITS;
+        int64:sr2 = x[at] + (((pr * COSINE_2) + (rr * COSINE_1) + HALF_UNIT) >> UNIT_BITS);
+        int64:si2 = x[at + 1i64] + (((pi * COSINE_2) + (ri * COSINE_1) + HALF_UNIT) >> UNIT_BITS);
+        int64:tr = ((qr * SINE_2) - (sr * SINE_1) + HALF_UNIT) >> UNIT_BITS;
+        int64:ti = ((qi * SINE_2) - (si * SINE_1) + HALF_UNIT) >> UNIT_BITS;
+        y[to + at] = x[at] + pr + rr;
+        y[to + at + 1i64] = x[at + 1i64] + pi + ri;
+        y[to + apart + at] = ur + vi;
+        y[to + apart + at + 1i64] = ui - vr;
+        y[to + (2i64 * apart) + at] = sr2 + ti;
+        y[to + (2i64 * apart) + at + 1i64] = si2 - tr;
+        y[to + (3i64 * apart) + at] = sr2 - ti;
+        y[to + (3i64 * apart) + at + 1i64] = si2 + tr;
+        y[to + (4i64 * apart) + at] = ur - vi;
+        y[to + (4i64 * apart) + at + 1i64] = ui + vr;
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+// n values of a spectrum, `stride` apart in `x`, become n of sound; the first and the last 60 have to be laid over those of the blocks before and after. They come with fewer bits when they are very loud, so that no sum is too large.
+func:from_spectrum = NIL(CeltTables->:t, int64[]:u, int64[]:v, fixed int64[]:x, int64:first, int64:stride, int64:n, int64[]:out) never fails {
+    int64:most = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { int64:q = x[first + (i * stride)]; most = most | (is (q < 0i64) : -q : q); i = i + 1i64; }
+    int64:half = n >> 1i64;
+    if (most == 0i64) { i = 0i64; while (i < n) decreases (n - i) { out[i] = 0i64; i = i + 1i64; } pass NIL; }
+    int64:down = 0i64;
+    while ((most >> down) > 33554431i64) decreases (64i64 - down) { down = down + 1i64; }
+    int64:rounding = (1i64 << down) >> 1i64;
+    int64:at = half - 60i64;                    // where the angles for this size are: 60, 120, 240, 480
+    i = 0i64;
+    while (i < half) decreases (half - i) {
+        int64:p = (x[first + (2i64 * i * stride)] + rounding) >> down;
+        int64:q = (x[first + ((n - 1i64 - (2i64 * i)) * stride)] + rounding) >> down;
+        u[2i64 * i] = raw real_of(p, q, t.c[at + i], t.s[at + i]);
+        u[(2i64 * i) + 1i64] = raw imag_of(p, q, t.c[at + i], t.s[at + i]);
+        i = i + 1i64;
+    }
+    drop fourier_pass(t, u[0i64...n], v[0i64...n], 1i64, 4i64, half / 4i64);
+    drop fourier_pass(t, v[0i64...n], u[0i64...n], 4i64, 3i64, half / 12i64);
+    drop fourier_pass(t, u[0i64...n], v[0i64...n], 12i64, 5i64, half / 60i64);
+    bool:in_v = true;
+    if (half == 120i64) { drop fourier_pass(t, v[0i64...n], u[0i64...n], 60i64, 2i64, 1i64); in_v = false; }
+    if (half == 240i64) { drop fourier_pass(t, v[0i64...n], u[0i64...n], 60i64, 4i64, 1i64); in_v = false; }
+    if (half == 480i64) { drop fourier_pass(t, v[0i64...n], u[0i64...n], 60i64, 4i64, 2i64); drop fourier_pass(t, u[0i64...n], v[0i64...n], 240i64, 2i64, 1i64); }
+    i = 0i64;
+    while (i < half) decreases (half - i) {
+        int64:re = is (in_v) : v[2i64 * i] : u[2i64 * i];
+        int64:im = is (in_v) : v[(2i64 * i) + 1i64] : u[(2i64 * i) + 1i64];
+        out[2i64 * i] = raw between64((raw imag_of(re, im, t.c[at + i], t.s[at + i])) << down, -LOUDEST, LOUDEST);
+        out[n - 1i64 - (2i64 * i)] = raw between64(-((raw real_of(re, im, t.c[at + i], t.s[at + i])) << down), -LOUDEST, LOUDEST);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- What is remembered
+// Room to work in: clearing it for every frame would take as long as everything else
+struct:CeltRoom = { List<int64>:x; List<int64>:y; List<int64>:spectrum; List<int64>:block; List<int64>:u; List<int64>:v; List<int64>:heard1; List<int64>:heard2; };
+func:celt_room = CeltRoom() never fails {
+    pass CeltRoom{ x: raw zeros(960i64), y: raw zeros(960i64), spectrum: raw zeros(960i64), block: raw zeros(960i64), u: raw zeros(960i64), v: raw zeros(960i64), heard1: raw zeros(640i64), heard2: raw zeros(640i64) };
+};
+pub struct:CeltDecoder = {
+    CeltTables:t; CeltRoom:room;
+    int64:at;                                   // where the 2,168 values of the sound are that count now
+    List<int64>:left; List<int64>:right;        // sound before the last filter, and the lap of the next frame
+    int64[42]:energy; int64[42]:one_ago; int64[42]:two_ago; int64[42]:background;
+    int64[2]:last;                              // of the last filter
+    int64:seed;
+    int64:lost;                                 // in units of 2.5 ms
+    bool:folded;                                // whether the lap was made for a frame that was lost
+    bool:no_period;                             // whether going on with the last period would be a bad idea
+    int64:period; int64:period_before; int64:gain; int64:gain_before; int64:tone; int64:tone_before;
+    int64:last_period; int64[24]:left_taps; int64[24]:right_taps;
+    bool:upright;
+};
+pub func:celt_decoder = CeltDecoder(bool:one_channel) never fails {
+    CeltDecoder:d = CeltDecoder{ t: raw celt_tables(), room: raw celt_room(), at: 0i64, left: raw zeros(ROOM), right: raw zeros(ROOM), energy: [], one_ago: [], two_ago: [], background: [], last: [], seed: 0i64, lost: 0i64, folded: false, no_period: true,
+        period: 0i64, period_before: 0i64, gain: 0i64, gain_before: 0i64, tone: 0i64, tone_before: 0i64, last_period: 0i64, left_taps: [], right_taps: [], upright: one_channel };
+    drop celt_forget(@d);
+    pass move(d);
+};
+pub func:celt_forget = NIL(CeltDecoder->:d) never fails {
+    d.at = 0i64; drop put_zeros(d.left[0i64...WINDOW]); drop put_zeros(d.right[0i64...WINDOW]); d.energy = []; d.background = []; d.last = [];
+    int64:i = 0i64;
+    while (i < 42i64) decreases (42i64 - i) { d.one_ago[i] = -469762048i64; d.two_ago[i] = -469762048i64; i = i + 1i64; }
+    d.seed = 0i64; d.lost = 0i64; d.folded = false; d.no_period = true;
+    d.period = 0i64; d.period_before = 0i64; d.gain = 0i64; d.gain_before = 0i64; d.tone = 0i64; d.tone_before = 0i64;
+    pass NIL;
+};
+
+// --- Sound
+func:scaled = NIL(fixed int64[]:x, int64[]:out, fixed int64[]:energy, int64:first, int64:last, int64:lm) never fails {
+    int64:i = 0i64;
+    int64:from = raw band_at(first, lm);
+    while (i < from) decreases (from - i) { out[i] = 0i64; i = i + 1i64; }
+    int64:band = first;
+    while (band < last) decreases (last - band) {
+        int64:e = raw between64(energy[band] + ((ENERGY_MEANS_Q4[band] => int64) << 20i64), -1073741824i64, 402653183i64);
+        int64:g = raw part_of_power(e);
+        int64:down = 44i64 - (e >> 24i64);
+        int64:to = raw band_at(band + 1i64, lm);
+        if (down > 62i64) { while (i < to) decreases (to - i) { out[i] = 0i64; i = i + 1i64; } }
+        else { int64:half = 1i64 << (down - 1i64); while (i < to) decreases (to - i) { out[i] = ((x[i] * g) + half) >> down; i = i + 1i64; } }
+        band = band + 1i64;
+    }
+    int64:n = 120i64 << lm;
+    while (i < n) decreases (n - i) { out[i] = 0i64; i = i + 1i64; }
+    pass NIL;
+};
+// Lays a block over the end of the one before, which has left 60 values at `at`. Behind it are 60 for the next one.
+func:lay_over = NIL(CeltTables->:t, int64[]:sound, int64:at, fixed int64[]:block) never fails {
+    int64:n = block.len;
+    int64:i = 0i64;
+    while (i < 60i64) decreases (60i64 - i) {
+        int64:was = sound[at + i];
+        int64:new_v = block[59i64 - i];
+        int64:w = t.window[i];
+        int64:u = t.window[119i64 - i];
+        sound[at + i] = ((u * was) - (w * new_v) + 8388608i64) >> 24i64;
+        sound[at + 119i64 - i] = ((w * was) + (u * new_v) + 8388608i64) >> 24i64;
+        i = i + 1i64;
+    }
+    while (i < n) decreases (n - i) { sound[at + 60i64 + i] = block[i]; i = i + 1i64; }
+    pass NIL;
+};
+// The frame: the last n of the 2,048 values, from the spectra of its blocks
+func:to_sound = NIL(CeltTables->:t, CeltRoom->:room, int64[]:left, int64[]:right, bool:both, bool:short, int64:lm) never fails {
+    int64:n = 120i64 << lm;
+    int64:blocks = is (short) : 1i64 << lm : 1i64;
+    int64:size = is (short) : 120i64 : n;
+    int64:i = 0i64;
+    while (i < blocks) decreases (blocks - i) {
+        drop from_spectrum(t, room.u[0i64...size], room.v[0i64...size], room.spectrum[0i64...n], i, blocks, size, room.block[0i64...size]);
+        drop lay_over(t, left, KEPT - n + (i * size), room.block[0i64...size]);
+        if (both) { drop lay_over(t, right, KEPT - n + (i * size), room.block[0i64...size]); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+fixed int64[9]:TONES = [10048i64, 7112i64, 4248i64, 15200i64, 8784i64, 0i64, 26208i64, 3280i64, 0i64];
+// Adds what was heard a period ago, which makes tones clearer. From one period and gain (15 fractional bits) to another in 120 samples
+func:comb = NIL(CeltTables->:t, int64[]:x, int64:at, int64:n, int64:p0, int64:p1, int64:g0, int64:g1, int64:tone0, int64:tone1, int64:lap) never fails {
+    if ((g0 == 0i64) && (g1 == 0i64)) { pass NIL; }
+    int64:a = raw between64(p0, 15i64, KEPT - 1000i64);
+    int64:b = raw between64(p1, 15i64, KEPT - 1000i64);
+    int64:t0 = 3i64 * (tone0 & 3i64);
+    int64:t1 = 3i64 * (tone1 & 3i64);
+    // With 24 fractional bits
+    int64:a0 = (g0 * TONES[t0]) >> 6i64;
+    int64:a1 = (g0 * TONES[t0 + 1i64]) >> 6i64;
+    int64:a2 = (g0 * TONES[t0 + 2i64]) >> 6i64;
+    int64:b0 = (g1 * TONES[t1]) >> 6i64;
+    int64:b1 = (g1 * TONES[t1 + 1i64]) >> 6i64;
+    int64:b2 = (g1 * TONES[t1 + 2i64]) >> 6i64;
+    int64:i = 0i64;
+    if ((g0 != g1) || (a != b) || (tone0 != tone1)) {
+        while (i < lap) decreases (lap - i) {
+            int64:f = (t.window[i] * t.window[i]) >> 24i64;
+            int64:e = 16777216i64 - f;
+            int64:k = at + i - a;
+            int64:l = at + i - b;
+            int64:v = ((e * a0) >> 24i64) * x[k] + ((e * a1) >> 24i64) * (x[k + 1i64] + x[k - 1i64]) + ((e * a2) >> 24i64) * (x[k + 2i64] + x[k - 2i64])
+                + ((f * b0) >> 24i64) * x[l] + ((f * b1) >> 24i64) * (x[l + 1i64] + x[l - 1i64]) + ((f * b2) >> 24i64) * (x[l + 2i64] + x[l - 2i64]);
+            x[at + i] = raw between64(x[at + i] + ((v + 8388608i64) >> 24i64), -LOUDEST, LOUDEST);
+            i = i + 1i64;
+        }
+    }
+    if (g1 == 0i64) { pass NIL; }
+    while (i < n) decreases (n - i) {
+        int64:l = at + i - b;
+        int64:v = (b0 * x[l]) + (b1 * (x[l + 1i64] + x[l - 1i64])) + (b2 * (x[l + 2i64] + x[l - 2i64]));
+        x[at + i] = raw between64(x[at + i] + ((v + 8388608i64) >> 24i64), -LOUDEST, LOUDEST);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// High frequencies were made louder before they were coded. Adds to every second place of `out`, with 30 fractional bits for full scale
+func:soften = int64(fixed int64[]:x, int64[]:out, int64:channel, int64:last) never fails {
+    int64:m = last;
+    int64:i = 0i64;
+    while (i < x.len) decreases (x.len - i) {
+        int64:v = x[i] + m;
+        m = ((v * 27853i64) + 16384i64) >> 15i64;
+        out[(2i64 * i) + channel] = (v + 1i64) >> 1i64;
+        i = i + 1i64;
+    }
+    pass m;
+};
+// The n oldest samples aren't needed any more, and behind the newest there is room for n
+func:step = NIL(CeltDecoder->:d, int64:n) never fails {
+    d.at = d.at + n;
+    if (d.at + WINDOW <= ROOM) { drop put_zeros(d.left[(d.at + WINDOW - n)...(d.at + WINDOW)]); drop put_zeros(d.right[(d.at + WINDOW - n)...(d.at + WINDOW)]); pass NIL; }
+    int64:i = 0i64;
+    while (i < WINDOW) decreases (WINDOW - i) {
+        int64:k = d.at + i;
+        d.left[i] = is (k < ROOM) : d.left[k] : 0i64;
+        d.right[i] = is (k < ROOM) : d.right[k] : 0i64;
+        i = i + 1i64;
+    }
+    d.at = 0i64;
+    pass NIL;
+};
+
+// --- A frame of 120 << lm samples. `first` is 17 when the speech below 8 kHz comes from the other half. The bits begin where the reader is. The answer is false when they contradict themselves.
+pub func:celt_frame = bool(CeltDecoder->:d, fixed uint8[]:b, RangeReader->:r, int64:first, int64:last, int64:channels, int64:lm, int64[]:out) never fails {
+    int64:n = 120i64 << lm;
+    int64:bytes = r.stop - r.from;
+    if (bytes <= 1i64) { drop celt_lost(d, first, last, lm, out); pass true; }
+    if (d.lost == 0i64) { d.no_period = false; }
+    int64:i = 0i64;
+    if (channels == 1i64) { while (i < BAND_COUNT) decreases (BAND_COUNT - i) { d.energy[i] = raw higher64(d.energy[i], d.energy[i + BAND_COUNT]); i = i + 1i64; } }
+    int64:all = 8i64 * bytes;
+    int64:spent = raw bits_spent(r);
+    bool:silence = (spent >= all);
+    if (spent == 1i64) { silence = raw rare_bit(b, r, 15i64); }
+    if (silence) { drop spend_all(r); spent = all; }
+    int64:gain = 0i64;
+    int64:period = 0i64;
+    int64:tone = 0i64;
+    if ((first == 0i64) && (spent + 16i64 <= all)) {
+        if (raw rare_bit(b, r, 1i64)) {
+            int64:octave = raw even_number(b, r, 6i64);
+            period = (16i64 << octave) + (raw back_bits(b, r, 4i64 + octave)) - 1i64;
+            gain = 3072i64 * ((raw back_bits(b, r, 3i64)) + 1i64);
+            if ((raw bits_spent(r)) + 2i64 <= all) { tone = raw symbol_of(b, r, TAPSET[0i64...3i64], 2i64); }
+        }
+        spent = raw bits_spent(r);
+    }
+    bool:short = false;
+    if ((lm > 0i64) && (spent + 3i64 <= all)) { short = raw rare_bit(b, r, 3i64); spent = raw bits_spent(r); }
+    bool:alone = is (spent + 3i64 <= all) : raw rare_bit(b, r, 3i64) : false;
+    if (!alone && (d.lost != 0i64)) { drop guess_energies(d, first, last, lm); }
+    drop read_energies(b, r, d.energy[0i64...42i64], first, last, alone, channels, lm);
+    int64[21]:changes = [];
+    drop read_resolutions(b, r, first, last, short, changes[0i64...21i64], lm);
+    BandReader:c = BandReader{ seed: d.seed, left: 0i64, spread: 2i64, band: 0i64, change: 0i64, joined: 0i64, upright: d.upright };
+    if ((raw bits_spent(r)) + 4i64 <= all) { c.spread = raw symbol_of(b, r, SPREAD[0i64...4i64], 5i64); }
+    Shares:s = raw shares(lm, channels);
+    // The encoder may give more to some bands
+    int64:eighths = 8i64 * all;
+    int64:rare = 6i64;
+    spent = raw eighths_spent(r);
+    i = first;
+    while (i < last) decreases (last - i) {
+        int64:w = (channels * ((BANDS[i + 1i64] => int64) - (BANDS[i] => int64))) << lm;
+        int64:step = raw lower64(8i64 * w, raw higher64(48i64, w));
+        int64:this_rare = rare;
+        int64:extra = 0i64;
+        while ((spent + (8i64 * this_rare) < eighths) && (extra < s.most[i])) decreases (eighths) {
+            bool:more = raw rare_bit(b, r, this_rare);
+            spent = raw eighths_spent(r);
+            if (!more) { break; }
+            extra = extra + step;
+            eighths = eighths - step;
+            this_rare = 1i64;
+        }
+        s.extra[i] = extra;
+        if (extra > 0i64) { rare = raw higher64(2i64, rare - 1i64); }
+        i = i + 1i64;
+    }
+    int64:trim = is (spent + 48i64 <= eighths) : raw symbol_of(b, r, TRIM[0i64...11i64], 7i64) : 5i64;
+    int64:bits = (8i64 * all) - (raw eighths_spent(r)) - 1i64;
+    int64:holes_bit = is (short && (lm >= 2i64) && (bits >= (lm + 2i64) << 3i64)) : 8i64 : 0i64;
+    drop share_bits(b, r, @s, first, last, trim, bits - holes_bit, channels, lm);
+    c.joined = s.joined;
+    drop read_fine_energies(b, r, d.energy[0i64...42i64], first, last, s.fine[0i64...21i64], channels);
+    int64[42]:masks = [];
+    drop read_bands(@c, b, r, @s, first, last, d.room.heard1[0i64...640i64], d.room.heard2[0i64...640i64], d.room.x[0i64...n], d.room.y[0i64...n], masks[0i64...42i64], short, changes[0i64...21i64], (8i64 * all) - holes_bit, channels, lm);
+    bool:fill = false;
+    if (holes_bit > 0i64) { fill = ((raw back_bits(b, r, 1i64)) == 1i64); }
+    drop read_last_energies(b, r, d.energy[0i64...42i64], first, last, s.fine[0i64...21i64], s.late[0i64...21i64], all - (raw bits_spent(r)), channels);
+    if (fill) {
+        i = first;
+        while (i < last) decreases (last - i) {
+            drop fill_band(d.room.x[0i64...n], masks[0i64...42i64], i, 0i64, channels, lm, d.energy[0i64...42i64], d.one_ago[0i64...42i64], d.two_ago[0i64...42i64], @s, @c.seed);
+            if (channels == 2i64) { drop fill_band(d.room.y[0i64...n], masks[0i64...42i64], i, 1i64, channels, lm, d.energy[0i64...42i64], d.one_ago[0i64...42i64], d.two_ago[0i64...42i64], @s, @c.seed); }
+            i = i + 1i64;
+        }
+    }
+    if (silence) { i = 0i64; while (i < BAND_COUNT * channels) decreases ((BAND_COUNT * channels) - i) { d.energy[i] = -469762048i64; i = i + 1i64; } }
+    drop make_room(d, n);
+    if (silence) { drop put_zeros(d.room.spectrum[0i64...n]); }
+    else { drop scaled(d.room.x[0i64...n], d.room.spectrum[0i64...n], d.energy[0i64...21i64], first, last, lm); }
+    drop to_sound(@d.t, @d.room, d.left[d.at...(d.at + WINDOW)], d.right[d.at...(d.at + WINDOW)], channels == 1i64, short, lm);
+    if (channels == 2i64) {
+        if (!silence) { drop scaled(d.room.y[0i64...n], d.room.spectrum[0i64...n], d.energy[21i64...42i64], first, last, lm); }
+        drop to_sound(@d.t, @d.room, d.right[d.at...(d.at + WINDOW)], d.left[0i64...0i64], false, short, lm);
+    }
+    drop comb(@d.t, d.left[d.at...(d.at + KEPT)], KEPT - n, 120i64, d.period_before, d.period, d.gain_before, d.gain, d.tone_before, d.tone, LAP);
+    drop comb(@d.t, d.right[d.at...(d.at + KEPT)], KEPT - n, 120i64, d.period_before, d.period, d.gain_before, d.gain, d.tone_before, d.tone, LAP);
+    if (lm > 0i64) {
+        drop comb(@d.t, d.left[d.at...(d.at + KEPT)], KEPT - n + 120i64, n - 120i64, d.period, period, d.gain, gain, d.tone, tone, LAP);
+        drop comb(@d.t, d.right[d.at...(d.at + KEPT)], KEPT - n + 120i64, n - 120i64, d.period, period, d.gain, gain, d.tone, tone, LAP);
+    }
+    d.period_before = is (lm > 0i64) : period : d.period;
+    d.gain_before = is (lm > 0i64) : gain : d.gain;
+    d.tone_before = is (lm > 0i64) : tone : d.tone;
+    d.period = period;
+    d.gain = gain;
+    d.tone = tone;
+    drop remember_energies(d, first, last, channels, short, lm);
+    d.seed = r.width;
+    d.last[0i64] = raw soften(d.left[(d.at + KEPT - n)...(d.at + KEPT)], out, 0i64, d.last[0i64]);
+    d.last[1i64] = raw soften(d.right[(d.at + KEPT - n)...(d.at + KEPT)], out, 1i64, d.last[1i64]);
+    d.lost = 0i64;
+    d.folded = false;
+    pass ((raw bits_spent(r)) <= all) && !r.wrong;
+};
+func:remember_energies = NIL(CeltDecoder->:d, int64:first, int64:last, int64:channels, bool:short, int64:lm) never fails {
+    int64:i = 0i64;
+    if (channels == 1i64) { while (i < BAND_COUNT) decreases (BAND_COUNT - i) { d.energy[i + BAND_COUNT] = d.energy[i]; i = i + 1i64; } }
+    // A thousandth for each 2.5 ms
+    int64:rise = (raw lower64(160i64, d.lost + (1i64 << lm))) * 16777i64;
+    i = 0i64;
+    while (i < 42i64) decreases (42i64 - i) {
+        if (!short) { d.two_ago[i] = d.one_ago[i]; d.one_ago[i] = d.energy[i]; } else { d.one_ago[i] = raw lower64(d.one_ago[i], d.energy[i]); }
+        d.background[i] = raw lower64(d.background[i] + rise, d.energy[i]);
+        int64:band = i % BAND_COUNT;
+        if ((band < first) || (band >= last)) { d.energy[i] = 0i64; d.one_ago[i] = -469762048i64; d.two_ago[i] = -469762048i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// After a loss, the frame is told by its difference to one that didn't come: better too low than too loud
+func:guess_energies = NIL(CeltDecoder->:d, int64:first, int64:last, int64:lm) never fails {
+    int64:missing = raw lower64(10i64, d.lost >> lm);
+    int64:safety = is (lm == 0i64) : 25165824i64 : (is (lm == 1i64) : 8388608i64 : 0i64);
+    int64:i = 0i64;
+    while (i < 42i64) decreases (42i64 - i) {
+        int64:band = i % BAND_COUNT;
+        if ((band >= first) && (band < last)) {
+            int64:e0 = d.energy[i];
+            int64:e1 = d.one_ago[i];
+            int64:e2 = d.two_ago[i];
+            if (e0 < (raw higher64(e1, e2))) {
+                int64:slope = raw higher64(e1 - e0, (e2 - e0) >> 1i64);
+                e0 = raw higher64(-335544320i64, e0 - (raw higher64(0i64, (1i64 + missing) * slope)));
+            }
+            else { e0 = raw lower64(e0, raw lower64(e1, e2)); }
+            d.energy[i] = e0 - safety;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:make_room = NIL(CeltDecoder->:d, int64:n) never fails {
+    drop step(d, n);
+    if (d.folded) {
+        // What stands behind the last sound went on by itself: folded and windowed it is what a frame would have left
+        drop fold_lap(d, d.left[d.at...(d.at + WINDOW)], n);
+        drop fold_lap(d, d.right[d.at...(d.at + WINDOW)], n);
+    }
+    pass NIL;
+};
+func:fold_lap = NIL(CeltDecoder->:d, int64[]:x, int64:n) never fails {
+    int64[120]:e = [];
+    int64:at = KEPT - n;
+    int64:i = 0i64;
+    // Without the comb filter, which will be applied to it again. It reads what is there, and not what it has made
+    int64:a = raw between64(d.period_before, 15i64, 1040i64);
+    int64:b = raw between64(d.period, 15i64, 1040i64);
+    while (i < 120i64) decreases (120i64 - i) {
+        int64:v = x[at + i];
+        int64:t1 = 3i64 * (d.tone & 3i64);
+        int64:l = at + i - b;
+        if (d.gain != 0i64) {
+            v = v - ((((d.gain * TONES[t1]) >> 6i64) * x[l] + ((d.gain * TONES[t1 + 1i64]) >> 6i64) * (x[l + 1i64] + x[l - 1i64]) + ((d.gain * TONES[t1 + 2i64]) >> 6i64) * (x[l + 2i64] + x[l - 2i64]) + 8388608i64) >> 24i64);
+        }
+        e[i] = v;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 60i64) decreases (60i64 - i) { x[at + i] = ((d.t.window[i] * e[119i64 - i]) + (d.t.window[119i64 - i] * e[i]) + 8388608i64) >> 24i64; i = i + 1i64; }
+    pass NIL;
+};
+// A frame that didn't come
+pub func:celt_lost = NIL(CeltDecoder->:d, int64:first, int64:last, int64:lm, int64[]:out) never fails {
+    int64:n = 120i64 << lm;
+    if ((d.lost >= 40i64) || (first != 0i64) || d.no_period) {
+        // Noise, that is as loud in each band as the quietest moment lately
+        drop make_room(d, n);
+        int64:softer = is (d.lost == 0i64) : 25165824i64 : 8388608i64;
+        int64:c = 0i64;
+        // With one channel there is one noise
+        while (c < (is (d.upright) : 1i64 : 2i64)) decreases (2i64 - c) {
+            int64:band = first;
+            while (band < last) decreases (last - band) {
+                int64:k = band + (c * BAND_COUNT);
+                d.energy[k] = raw higher64(d.background[k], d.energy[k] - softer);
+                int64:i = raw band_at(band, lm);
+                int64:to = raw band_at(band + 1i64, lm);
+                while (i < to) decreases (to - i) { d.seed = raw shuffled(d.seed); d.room.x[i] = ((d.seed << 32i64) >> 52i64) << 12i64; i = i + 1i64; }
+                drop set_size(d.room.x[(raw band_at(band, lm))...to], ONE_VALUE);
+                band = band + 1i64;
+            }
+            drop scaled(d.room.x[0i64...n], d.room.spectrum[0i64...n], d.energy[(c * BAND_COUNT)...((c + 1i64) * BAND_COUNT)], first, last, lm);
+            if (d.upright) { drop to_sound(@d.t, @d.room, d.left[d.at...(d.at + WINDOW)], d.right[d.at...(d.at + WINDOW)], true, false, lm); }
+            else if (c == 0i64) { drop to_sound(@d.t, @d.room, d.left[d.at...(d.at + WINDOW)], d.right[0i64...0i64], false, false, lm); }
+            else { drop to_sound(@d.t, @d.room, d.right[d.at...(d.at + WINDOW)], d.left[0i64...0i64], false, false, lm); }
+            c = c + 1i64;
+        }
+        d.folded = false;
+        d.no_period = true;
+    }
+    else {
+        int64:keep = 1073741824i64;
+        if (d.lost == 0i64) {
+            d.last_period = raw find_period(d.left[d.at...(d.at + KEPT)], d.right[d.at...(d.at + KEPT)]);
+            drop find_taps(d.left[d.at...(d.at + KEPT)], d.t.window[0i64...120i64], d.left_taps[0i64...24i64]);
+            drop find_taps(d.right[d.at...(d.at + KEPT)], d.t.window[0i64...120i64], d.right_taps[0i64...24i64]);
+        }
+        else { keep = 858993459i64; }
+        drop go_on_for(d.left[d.at...(d.at + WINDOW)], d.t.window[0i64...120i64], d.left_taps[0i64...24i64], d.last_period, n, keep);
+        drop go_on_for(d.right[d.at...(d.at + WINDOW)], d.t.window[0i64...120i64], d.right_taps[0i64...24i64], d.last_period, n, keep);
+        d.folded = true;
+    }
+    d.last[0i64] = raw soften(d.left[(d.at + KEPT - n)...(d.at + KEPT)], out, 0i64, d.last[0i64]);
+    d.last[1i64] = raw soften(d.right[(d.at + KEPT - n)...(d.at + KEPT)], out, 1i64, d.last[1i64]);
+    d.lost = raw lower64(10000i64, d.lost + (1i64 << lm));
+    pass NIL;
+};

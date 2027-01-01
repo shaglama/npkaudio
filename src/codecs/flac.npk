@@ -1,0 +1,406 @@
+mod:flac;
+
+// FLAC (RFC 9639): sound without a loss. Samples come out as the file has them, 4 to 32 bits each, so that the checksum of a file can be checked; q30_of makes them louder or softer for the mixer.
+use "../contracts/audio_types.npk".*;
+use "./bits.npk".*;
+use "./md5.npk".*;
+
+pub fixed int64:MOST_FLAC_BLOCK = 65535i64;
+fixed int64:MOST_POINTS = 65536i64;             // of a table for going to places
+
+// STREAMINFO, and where frames begin in a file.
+pub struct:FlacInfo = {
+    AudioStatus:status;
+    int64:least_block; int64:most_block;
+    int64:rate; int64:channels; int64:bits;
+    int64:frames;                               // samples of each channel, or 0 when the file doesn't say
+    bool:has_sum; uint8[16]:sum;
+    int64:data_from;                            // the first frame, from the beginning of what was read
+    List<FlacPoint>:points;
+};
+#[derive(Copy)]
+pub struct:FlacPoint = { int64:sample; int64:at; };     // the frame with this sample begins `at` bytes behind the first one
+#[derive(Copy)]
+pub struct:FlacFrame = { AudioStatus:status; int64:used; int64:first; int64:frames; int64:channels; int64:bits; int64:rate; };      // `used` bytes were read. The first sample's number is `first`
+
+pub struct:FlacDecoder = { List<int64>:work; int64:block; };        // samples of a block, one channel behind the other
+
+pub func:flac_decoder = FlacDecoder() never fails { pass FlacDecoder{ work: raw list_init::<int64>(4096i64), block: 0i64 }; };
+
+func:no_info = FlacInfo(AudioStatus:s) never fails {
+    pass FlacInfo{ status: s, least_block: 0i64, most_block: 0i64, rate: 0i64, channels: 0i64, bits: 0i64, frames: 0i64, has_sum: false, sum: [], data_from: 0i64, points: raw list_init::<FlacPoint>(1i64) };
+};
+func:big_endian = int64(fixed uint8[]:b, int64:at, int64:n) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { v = (v << 8i64) | (is (at + i < b.len) : b[at + i] => int64 : 0i64); i = i + 1i64; }
+    pass v;
+};
+
+// What the beginning of a file says, "fLaC" and its blocks of metadata; or those blocks alone, as other files have them, when `b` begins with a block. MoreBytes when they go on behind `b`.
+pub func:flac_open = FlacInfo(fixed uint8[]:b) never fails {
+    int64:at = 0i64;
+    // An ID3 tag doesn't belong there, but is found there
+    if (b.len >= 10i64) {
+        if ((raw big_endian(b, 0i64, 3i64)) == 4801587i64) {
+            int64:size = ((b[6i64] & 127u8) => int64) << 21i64 | ((b[7i64] & 127u8) => int64) << 14i64 | ((b[8i64] & 127u8) => int64) << 7i64 | ((b[9i64] & 127u8) => int64);
+            at = 10i64 + size;
+            if (at + 4i64 > b.len) { FlacInfo:q = raw no_info(AudioStatus.MoreBytes); q.data_from = at + 4i64; pass move(q); }
+        }
+    }
+    if (b.len < at + 4i64) { pass (raw no_info(AudioStatus.MoreBytes)); }
+    if ((raw big_endian(b, at, 4i64)) == 1716281667i64) { at = at + 4i64; }
+    else if ((b[at] & 127u8) != 0u8) { pass (raw no_info(AudioStatus.NotThis)); }
+    FlacInfo:r = raw no_info(AudioStatus.Damaged);
+    bool:last = false;
+    bool:first = true;
+    while (!last) decreases (b.len - at) {
+        if (at + 4i64 > b.len) { r.status = AudioStatus.MoreBytes; r.data_from = at + 4i64; pass move(r); }
+        last = ((b[at] & 128u8) != 0u8);
+        int64:kind = (b[at] & 127u8) => int64;
+        int64:size = raw big_endian(b, at + 1i64, 3i64);
+        at = at + 4i64;
+        if ((kind == 127i64) || (first != (kind == 0i64))) { r.status = AudioStatus.Damaged; pass move(r); }
+        if (at + size > b.len) { r.status = AudioStatus.MoreBytes; r.data_from = at + size; pass move(r); }
+        if (kind == 0i64) {
+            if (size != 34i64) { pass move(r); }
+            r.least_block = raw big_endian(b, at, 2i64);
+            r.most_block = raw big_endian(b, at + 2i64, 2i64);
+            int64:v = raw big_endian(b, at + 10i64, 8i64 - 1i64);
+            // 20 bits, 3, 5 and 36: the last byte of eight comes alone
+            r.rate = v >> 36i64;
+            r.channels = ((v >> 33i64) & 7i64) + 1i64;
+            r.bits = ((v >> 28i64) & 31i64) + 1i64;
+            r.frames = ((v & 268435455i64) << 8i64) | (b[at + 17i64] => int64);
+            int64:i = 0i64;
+            while (i < 16i64) decreases (16i64 - i) { r.sum[i] = b[at + 18i64 + i]; if (b[at + 18i64 + i] != 0u8) { r.has_sum = true; } i = i + 1i64; }
+            if ((r.most_block < 16i64) || (r.least_block > r.most_block) || (r.bits < 4i64) || (r.rate > 1048575i64)) { pass move(r); }
+        }
+        if (kind == 3i64) {
+            int64:i = 0i64;
+            while ((i + 18i64 <= size) && (r.points.count < MOST_POINTS)) decreases (size - i) {
+                int64:sample = raw big_endian(b, at + i, 7i64);
+                // A place that is kept free has all bits
+                if (b[at + i] < 128u8) {
+                    sample = (sample << 8i64) | (b[at + i + 7i64] => int64);
+                    int64:offset = (((raw big_endian(b, at + i + 8i64, 7i64)) & 36028797018963967i64) << 8i64) | (b[at + i + 15i64] => int64);
+                    bool:later = true;
+                    if (r.points.count > 0i64) { later = (sample > r.points[r.points.count - 1i64].sample); }
+                    if (later && (offset < 4611686018427387904i64)) { drop list_push(@r.points, FlacPoint{ sample: sample, at: offset }); }
+                }
+                i = i + 18i64;
+            }
+        }
+        first = false;
+        at = at + size;
+    }
+    r.status = AudioStatus.Ok;
+    r.data_from = at;
+    pass move(r);
+};
+
+// The same for a part of a stream without any metadata: the first frame says what there is to know.
+pub func:flac_open_frames = FlacInfo(FlacDecoder->:d, fixed uint8[]:b) never fails {
+    FlacInfo:r = raw no_info(AudioStatus.NotThis);
+    List<int32>:out = raw list_init::<int32>(4096i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        at = raw flac_next_frame(@r, b, at);
+        if (at < 0i64) { break; }
+        drop list_clear(@out);
+        FlacFrame:f = raw flac_decode_frame(d, @r, b, at, @out);
+        if (f.status == AudioStatus.Ok) {
+            r.status = AudioStatus.Ok;
+            r.rate = f.rate;
+            r.channels = f.channels;
+            r.bits = f.bits;
+            r.data_from = at;
+            // Frames that count themselves are all as long as the first one
+            r.least_block = f.frames;
+            r.most_block = is ((b[at + 1i64] & 1u8) != 0u8) : MOST_FLAC_BLOCK : f.frames;
+            pass move(r);
+        }
+        at = at + 1i64;
+    }
+    pass move(r);
+};
+
+pub func:crc8 = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:c = 0i64;
+    int64:i = from;
+    while ((i < to) && (i < b.len)) decreases (to - i) {
+        c = c ^ (b[i] => int64);
+        int64:k = 0i64;
+        while (k < 8i64) decreases (8i64 - k) { c = is ((c & 128i64) != 0i64) : ((c << 1i64) ^ 7i64) & 255i64 : c << 1i64; k = k + 1i64; }
+        i = i + 1i64;
+    }
+    pass c;
+};
+// Four bits at a time: x^16 + x^15 + x^2 + 1
+fixed int64[16]:CRC16_STEP = [0i64, 32773i64, 32783i64, 10i64, 32795i64, 30i64, 20i64, 32785i64, 32819i64, 54i64, 60i64, 32825i64, 40i64, 32813i64, 32807i64, 34i64];
+pub func:crc16 = int64(fixed uint8[]:b, int64:from, int64:to) never fails {
+    int64:c = 0i64;
+    int64:i = from;
+    while ((i < to) && (i < b.len)) decreases (to - i) {
+        int64:v = b[i] => int64;
+        c = ((c << 4i64) & 65535i64) ^ CRC16_STEP[((c >> 12i64) ^ (v >> 4i64)) & 15i64];
+        c = ((c << 4i64) & 65535i64) ^ CRC16_STEP[((c >> 12i64) ^ v) & 15i64];
+        i = i + 1i64;
+    }
+    pass c;
+};
+
+// What a frame says of itself. `used` is where its header ends.
+#[derive(Copy)]
+struct:FrameHead = { AudioStatus:status; bool:variable; int64:number; int64:block; int64:rate; int64:assignment; int64:bits; int64:used; };
+func:no_head = FrameHead(AudioStatus:s) pure never fails { pass FrameHead{ status: s, variable: false, number: 0i64, block: 0i64, rate: 0i64, assignment: 0i64, bits: 0i64, used: 0i64 }; };
+fixed int64[12]:RATES = [0i64, 88200i64, 176400i64, 192000i64, 8000i64, 16000i64, 22050i64, 24000i64, 32000i64, 44100i64, 48000i64, 96000i64];
+fixed int64[8]:DEPTHS = [0i64, 8i64, 12i64, 0i64, 16i64, 20i64, 24i64, 32i64];
+func:frame_head = FrameHead(fixed uint8[]:b, int64:at, FlacInfo->:info) never fails {
+    if (at + 5i64 > b.len) { pass (raw no_head(AudioStatus.MoreBytes)); }
+    if ((b[at] != 255u8) || ((b[at + 1i64] & 254u8) != 248u8)) { pass (raw no_head(AudioStatus.Damaged)); }
+    FrameHead:h = raw no_head(AudioStatus.Damaged);
+    // Files from before 2007 don't have the bit, and are known by the sizes of their blocks
+    h.variable = (((b[at + 1i64] & 1u8) != 0u8) || (info.least_block != info.most_block));
+    int64:sizes = b[at + 2i64] => int64;
+    int64:kinds = b[at + 3i64] => int64;
+    h.assignment = kinds >> 4i64;
+    if (((kinds & 1i64) != 0i64) || (h.assignment > 10i64)) { pass h; }
+    // The number of the frame, or of its first sample, as UTF-8 writes a character, but up to 36 bits
+    int64:p = at + 4i64;
+    int64:lead = b[p] => int64;
+    p = p + 1i64;
+    int64:more = 0i64;
+    int64:mask = 128i64;
+    while ((more < 8i64) && ((lead & mask) != 0i64)) decreases (8i64 - more) { more = more + 1i64; mask = mask >> 1i64; }
+    if ((more == 1i64) || (more == 8i64)) { pass h; }
+    h.number = is (more == 0i64) : lead : lead & (mask - 1i64);
+    if (more == 7i64) { h.number = 0i64; }
+    int64:left = raw higher64(more - 1i64, 0i64);
+    if (p + left + 5i64 > b.len) { h.status = AudioStatus.MoreBytes; pass h; }
+    while (left > 0i64) decreases left {
+        if ((b[p] & 192u8) != 128u8) { pass h; }
+        h.number = (h.number << 6i64) | ((b[p] & 63u8) => int64);
+        p = p + 1i64;
+        left = left - 1i64;
+    }
+    int64:s = sizes >> 4i64;
+    if (s == 0i64) { pass h; }
+    if (s == 1i64) { h.block = 192i64; }
+    else if (s < 6i64) { h.block = 576i64 << (s - 2i64); }
+    else if (s == 6i64) { h.block = (b[p] => int64) + 1i64; p = p + 1i64; }
+    else if (s == 7i64) { h.block = (raw big_endian(b, p, 2i64)) + 1i64; p = p + 2i64; }
+    else { h.block = 256i64 << (s - 8i64); }
+    int64:q = sizes & 15i64;
+    if (q == 0i64) { h.rate = info.rate; }
+    else if (q < 12i64) { h.rate = RATES[q]; }
+    else if (q == 12i64) { h.rate = 1000i64 * (b[p] => int64); p = p + 1i64; }
+    else if (q == 13i64) { h.rate = raw big_endian(b, p, 2i64); p = p + 2i64; }
+    else if (q == 14i64) { h.rate = 10i64 * (raw big_endian(b, p, 2i64)); p = p + 2i64; }
+    else { pass h; }
+    int64:d = (kinds >> 1i64) & 7i64;
+    h.bits = is (d == 0i64) : info.bits : DEPTHS[d];
+    if ((h.bits == 0i64) || (h.block > MOST_FLAC_BLOCK)) { pass h; }
+    if ((raw crc8(b, at, p)) != (b[p] => int64)) { pass h; }
+    h.used = p + 1i64 - at;
+    h.status = AudioStatus.Ok;
+    pass h;
+};
+
+// The residual of a block of n samples, behind the first `order`.
+func:residual = bool(fixed uint8[]:b, BitReader->:r, int64[]:x, int64:n, int64:order) never fails {
+    int64:method = raw take_bits(b, r, 2i64);
+    if (method > 1i64) { pass false; }
+    int64:wide = 4i64 + method;
+    int64:escape = (1i64 << wide) - 1i64;
+    int64:parts = raw take_bits(b, r, 4i64);
+    int64:part = n >> parts;
+    if (((part << parts) != n) || (part < order) || (x.len < n)) { pass false; }
+    int64:i = order;
+    int64:k = 0i64;
+    while (k < (1i64 << parts)) decreases ((1i64 << parts) - k) {
+        k = k + 1i64;
+        int64:to = part * k;
+        int64:p = raw take_bits(b, r, wide);
+        if (raw ran_out(r)) { pass false; }
+        if (p == escape) {
+            int64:size = raw take_bits(b, r, 5i64);
+            while (i < to) decreases (to - i) { x[i] = raw take_signed(b, r, size); i = i + 1i64; }
+            continue;
+        }
+        while (i < to) decreases (to - i) {
+            int64:high = raw take_zeros(b, r, 4294967296i64 >> p);
+            if (high < 0i64) { pass false; }
+            int64:v = (high << p) | (raw take_bits(b, r, p));
+            x[i] = (v >> 1i64) ^ (-(v & 1i64));
+            i = i + 1i64;
+        }
+    }
+    pass true;
+};
+func:predicted = int64(fixed int64[]:x, int64:i, fixed int64[]:c) never fails {
+    if ((i < c.len) || (i > x.len)) { pass 0i64; }
+    fixed int64[]:before = x[(i - c.len)...i];
+    int64:sum = 0i64;
+    int64:k = 0i64;
+    while (k < c.len) decreases (c.len - k) { sum = sum + (c[k] * before[c.len - 1i64 - k]); k = k + 1i64; }
+    pass sum;
+};
+fixed int64:LARGEST_SAMPLE = 8589934592i64;        // 2^33: nothing good is that large
+func:subframe = bool(fixed uint8[]:b, BitReader->:r, int64[]:x, int64:n, int64:bits) never fails {
+    if (((raw take_bits(b, r, 1i64)) != 0i64) || (x.len < n)) { pass false; }
+    int64:kind = raw take_bits(b, r, 6i64);
+    int64:wasted = 0i64;
+    if ((raw take_bits(b, r, 1i64)) == 1i64) { wasted = (raw take_zeros(b, r, 40i64)) + 1i64; if ((wasted < 1i64) || (wasted >= bits)) { pass false; } }
+    int64:size = bits - wasted;
+    int64:i = 0i64;
+    if (kind == 0i64) {
+        int64:v = raw take_signed(b, r, size);
+        while (i < n) decreases (n - i) { x[i] = v; i = i + 1i64; }
+    }
+    else if (kind == 1i64) { while (i < n) decreases (n - i) { x[i] = raw take_signed(b, r, size); i = i + 1i64; } }
+    else if ((kind >= 8i64) && (kind <= 12i64)) {
+        int64:order = kind - 8i64;
+        if (order > n) { pass false; }
+        while (i < order) decreases (order - i) { x[i] = raw take_signed(b, r, size); i = i + 1i64; }
+        if (!(raw residual(b, r, x, n, order))) { pass false; }
+        while (i < n) decreases (n - i) {
+            int64:guess = 0i64;
+            pick (order) {
+                (1i64) { guess = x[i - 1i64]; },
+                (2i64) { guess = (2i64 * x[i - 1i64]) - x[i - 2i64]; },
+                (3i64) { guess = (3i64 * (x[i - 1i64] - x[i - 2i64])) + x[i - 3i64]; },
+                (4i64) { guess = (4i64 * (x[i - 1i64] + x[i - 3i64])) - (6i64 * x[i - 2i64]) - x[i - 4i64]; },
+                (*) { }
+            }
+            int64:v = x[i] + guess;
+            if ((v > LARGEST_SAMPLE) || (v < -LARGEST_SAMPLE)) { pass false; }
+            x[i] = v;
+            i = i + 1i64;
+        }
+    }
+    else if (kind >= 32i64) {
+        int64:order = kind - 31i64;
+        if (order > n) { pass false; }
+        while (i < order) decreases (order - i) { x[i] = raw take_signed(b, r, size); i = i + 1i64; }
+        int64:precision = (raw take_bits(b, r, 4i64)) + 1i64;
+        int64:shift = raw take_signed(b, r, 5i64);
+        if ((precision == 16i64) || (shift < 0i64)) { pass false; }
+        int64[32]:c = [];
+        int64:k = 0i64;
+        while (k < order) decreases (order - k) { c[k] = raw take_signed(b, r, precision); k = k + 1i64; }
+        if (!(raw residual(b, r, x, n, order))) { pass false; }
+        while (i < n) decreases (n - i) {
+            int64:v = x[i] + ((raw predicted(x, i, c[0i64...order])) >> shift);
+            if ((v > LARGEST_SAMPLE) || (v < -LARGEST_SAMPLE)) { pass false; }
+            x[i] = v;
+            i = i + 1i64;
+        }
+    }
+    else { pass false; }
+    if (wasted > 0i64) { i = 0i64; while (i < n) decreases (n - i) { x[i] = x[i] << wasted; i = i + 1i64; } }
+    pass (!(raw ran_out(r)));
+};
+
+func:failed = FlacFrame(AudioStatus:s) pure never fails { pass FlacFrame{ status: s, used: 0i64, first: 0i64, frames: 0i64, channels: 0i64, bits: 0i64, rate: 0i64 }; };
+
+// Decodes the frame that begins at `at`, and puts its samples behind those in `out`, channel by channel for each moment. A frame may have another rate, other channels and other bits than the one before: what it says of itself counts.
+pub func:flac_decode_frame = FlacFrame(FlacDecoder->:d, FlacInfo->:info, fixed uint8[]:b, int64:at, List<int32>->:out) never fails {
+    if ((at < 0i64) || (at >= b.len)) { pass (raw failed(is (at == b.len) : AudioStatus.End : AudioStatus.MoreBytes)); }
+    FrameHead:h = raw frame_head(b, at, info);
+    if (h.status != AudioStatus.Ok) { pass (raw failed(h.status)); }
+    int64:channels = is (h.assignment < 8i64) : h.assignment + 1i64 : 2i64;
+    int64:n = h.block;
+    while (d.work.count < n * channels) decreases ((n * channels) - d.work.count) { drop list_push(@d.work, 0i64); }
+    BitReader:r = raw bits_from(at + h.used, b.len);
+    int64:k = 0i64;
+    while (k < channels) decreases (channels - k) {
+        // The difference of two channels has a bit more
+        bool:side = (((h.assignment == 8i64) && (k == 1i64)) || ((h.assignment == 9i64) && (k == 0i64)) || ((h.assignment == 10i64) && (k == 1i64)));
+        if (!(raw subframe(b, @r, d.work[(n * k)...(n * (k + 1i64))], n, h.bits + (is (side) : 1i64 : 0i64)))) { pass (raw failed(is (raw ran_out(@r)) : AudioStatus.MoreBytes : AudioStatus.Damaged)); }
+        k = k + 1i64;
+    }
+    int64:over = raw to_byte(@r);
+    if (over + 2i64 > b.len) { pass (raw failed(AudioStatus.MoreBytes)); }
+    if ((raw crc16(b, at, over)) != (raw big_endian(b, over, 2i64))) { pass (raw failed(AudioStatus.Damaged)); }
+    int64:i = 0i64;
+    int64:most = (1i64 << (h.bits - 1i64)) - 1i64;
+    while (i < n) decreases (n - i) {
+        if (h.assignment >= 8i64) {
+            int64:one = d.work[i];
+            int64:two = d.work[n + i];
+            int64:left = one;
+            int64:right = two;
+            if (h.assignment == 8i64) { right = one - two; }
+            if (h.assignment == 9i64) { left = one + two; }
+            if (h.assignment == 10i64) { int64:sum = (one << 1i64) | (two & 1i64); left = (sum + two) >> 1i64; right = (sum - two) >> 1i64; }
+            drop list_push(out, (raw between64(left, -most - 1i64, most)) =>! int32);
+            drop list_push(out, (raw between64(right, -most - 1i64, most)) =>! int32);
+        } else {
+            k = 0i64;
+            while (k < channels) decreases (channels - k) { drop list_push(out, (raw between64(d.work[(n * k) + i], -most - 1i64, most)) =>! int32); k = k + 1i64; }
+        }
+        i = i + 1i64;
+    }
+    // With blocks of one size a frame says its own number, and all but the last are as long as the file says
+    pass FlacFrame{ status: AudioStatus.Ok, used: over + 2i64 - at, first: is (h.variable) : h.number : h.number * info.most_block, frames: n, channels: channels, bits: h.bits, rate: h.rate };
+};
+
+// The next place from `at` on where a frame may begin, or -1. What it says of itself has the right checksum.
+pub func:flac_next_frame = int64(FlacInfo->:info, fixed uint8[]:b, int64:at) never fails {
+    int64:i = raw higher64(at, 0i64);
+    while (i + 1i64 < b.len) decreases (b.len - i) {
+        if ((b[i] == 255u8) && ((b[i + 1i64] & 254u8) == 248u8)) { FrameHead:h = raw frame_head(b, i, info); if (h.status == AudioStatus.Ok) { pass i; } }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+// The number of the first sample of the frame at `at`, or -1.
+func:first_sample = int64(FlacInfo->:info, fixed uint8[]:b, int64:at) never fails {
+    FrameHead:h = raw frame_head(b, at, info);
+    if (h.status != AudioStatus.Ok) { pass -1i64; }
+    pass (is (h.variable) : h.number : h.number * info.most_block);
+};
+// Where in a file `b` the frame with a sample begins, or -1. By the file's table where it has one, and by halves.
+// It is decoded from there on, and samples before the one that is wanted are left out: FlacFrame.first says how many.
+pub func:flac_find = int64(FlacInfo->:info, fixed uint8[]:b, int64:sample) never fails {
+    int64:low = raw flac_next_frame(info, b, info.data_from);
+    if (low < 0i64) { pass -1i64; }
+    int64:high = b.len;                         // no frame from here on is wanted
+    int64:i = 0i64;
+    while (i < info.points.count) decreases (info.points.count - i) {
+        FlacPoint:p = info.points[i];
+        int64:at = info.data_from + p.at;
+        if ((at >= low) && (at < b.len)) {
+            // A table may be wrong
+            if ((raw first_sample(info, b, at)) == p.sample) { if (p.sample <= sample) { low = at; } else { high = raw lower64(high, at); } }
+        }
+        i = i + 1i64;
+    }
+    while (high - low > 1i64) decreases (high - low) {
+        int64:middle = raw flac_next_frame(info, b, low + ((high - low) / 2i64));
+        if ((middle < 0i64) || (middle >= high)) { high = low + ((high - low) / 2i64); continue; }
+        if ((raw first_sample(info, b, middle)) > sample) { high = low + ((high - low) / 2i64); } else { low = middle; }
+    }
+    pass low;
+};
+
+// --- The checksum of a file's samples
+pub func:flac_sum_samples = NIL(Md5->:m, fixed int32[]:samples, int64:bits) never fails {
+    int64:bytes = (bits + 7i64) >> 3i64;
+    int64:i = 0i64;
+    while (i < samples.len) decreases (samples.len - i) {
+        int64:v = samples[i] => int64;
+        int64:k = 0i64;
+        while (k < bytes) decreases (bytes - k) { drop md5_byte(m, ((v >> (8i64 * k)) & 255i64) =>! uint8); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// A frame's samples are whole numbers of so many bits, as the file has them; for everything else here they have 30 fractional bits.
+pub func:flac_to_q30 = NIL(int32[]:samples, int64:bits) never fails {
+    int64:i = 0i64;
+    while (i < samples.len) decreases (samples.len - i) { samples[i] = (raw in_q30(raw q30_of(samples[i] => int64, bits))) =>! int32; i = i + 1i64; }
+    pass NIL;
+};

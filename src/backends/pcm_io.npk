@@ -1,0 +1,79 @@
+mod:pcm_io;
+
+// What a sound device needs of the kernel, behind a trait, so that a test can be the kernel.
+use "../contracts/shared.npk".*;
+
+pub fixed int64:PCM_REFUSED = -1i64;
+pub fixed int64:PCM_LATER = -2i64;              // it would have to wait
+pub trait:PcmIo = {
+    func:ioctl = int64(Self->:self, int64:request, int64:address) never fails;     // what the kernel says, or one of these two
+    func:await_room = int64(Self->:self, int64:ns) never fails;                     // 1 when it takes more, 0 when the time is over, or PCM_REFUSED
+    func:hang_up = NIL(Self->:self) never fails;
+};
+
+fixed int64:SYS_CLOSE = 3i64;
+fixed int64:SYS_IOCTL = 16i64;
+fixed int64:SYS_OPENAT = 257i64;
+fixed int64:SYS_PPOLL = 271i64;
+fixed int64:OPEN_FLAGS = 526338i64;             // O_RDWR | O_CLOEXEC | O_NONBLOCK: a busy device would be waited for otherwise
+fixed int64:POLLOUT = 4i64;
+
+pub struct:SysPcm = { int64:handle; };          // -1 for none
+// A file below /dev/snd
+pub func:sys_sound = SysPcm(fixed uint8[]:path) never fails {
+    uint8[64]:b = [];
+    if (path.len > 63i64) { pass SysPcm{ handle: -1i64 }; }
+    int64:i = 0i64;
+    while (i < path.len) decreases (path.len - i) { b[i] = path[i]; i = i + 1i64; }
+    pass SysPcm{ handle: sys(SYS_OPENAT, -100i64, b[0i64...64i64].ptr, OPEN_FLAGS, 0i64) ?| -1i64 };
+};
+func:add_text = int64(uint8[]:b, int64:at, string:t) never fails { fixed uint8[]:x = string_bytes(t); int64:i = 0i64; while ((i < x.len) && (at + i < b.len)) decreases (x.len - i) { b[at + i] = x[i]; i = i + 1i64; } pass at + i; };
+func:add_number = int64(uint8[]:b, int64:at, int64:v) never fails {
+    if (v >= 10i64) { b[at] = (48i64 + ((v / 10i64) % 10i64)) =>! uint8; b[at + 1i64] = (48i64 + (v % 10i64)) =>! uint8; pass at + 2i64; }
+    b[at] = (48i64 + v) =>! uint8;
+    pass at + 1i64;
+};
+pub func:sys_control = SysPcm(int64:card) never fails {
+    uint8[64]:b = [];
+    int64:n = raw add_text(b[0i64...64i64], 0i64, "/dev/snd/controlC");
+    n = raw add_number(b[0i64...64i64], n, card);
+    pass (raw sys_sound(b[0i64...n]));
+};
+pub func:sys_playback = SysPcm(int64:card, int64:device) never fails {
+    uint8[64]:b = [];
+    int64:n = raw add_text(b[0i64...64i64], 0i64, "/dev/snd/pcmC");
+    n = raw add_number(b[0i64...64i64], n, card);
+    n = raw add_text(b[0i64...64i64], n, "D");
+    n = raw add_number(b[0i64...64i64], n, device);
+    n = raw add_text(b[0i64...64i64], n, "p");
+    pass (raw sys_sound(b[0i64...n]));
+};
+struct:PollOne = { int32:handle; int16:events; int16:came; };
+struct:Span = { int64:seconds; int64:ns; };
+impl:SysPcm:PcmIo = {
+    func:ioctl = int64(SysPcm->:self, int64:request, int64:address) never fails {
+        int64:i = 0i64;
+        while (i < 100i64) decreases (100i64 - i) {
+            Result<int64>:r = sys(SYS_IOCTL, self.handle, request, address);
+            if (!r.is_error) { pass r.value; }
+            if (r.err == WouldBlock) { pass PCM_LATER; }
+            if (r.err != Interrupted) { pass PCM_REFUSED; }
+            i = i + 1i64;
+        }
+        pass PCM_LATER;
+    };
+    func:await_room = int64(SysPcm->:self, int64:ns) never fails {
+        PollOne:p = PollOne{ handle: self.handle =>! int32, events: POLLOUT =>! int16, came: 0i16 };
+        Span:t = Span{ seconds: ns / 1000000000i64, ns: ns % 1000000000i64 };
+        Result<int64>:r = sys(SYS_PPOLL, @p, 1i64, @t, 0i64, 0i64);
+        if (r.is_error) { pass (is (r.err == Interrupted) : 0i64 : PCM_REFUSED); }
+        if (r.value == 0i64) { pass 0i64; }
+        // POLLERR also comes after an underrun: the next write says what it is
+        pass 1i64;
+    };
+    func:hang_up = NIL(SysPcm->:self) never fails {
+        if (self.handle >= 0i64) { discard(sys(SYS_CLOSE, self.handle) ?| 0i64); }
+        self.handle = -1i64;
+        pass NIL;
+    };
+};

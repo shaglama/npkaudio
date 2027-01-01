@@ -1,0 +1,324 @@
+mod:linux_alsa_pcm;
+
+// The hardware itself, through the kernel (include/uapi/sound/asound.h), for machines without a sound server: no other program can play while this one does. What alsa-lib would do is done here: finding out what the device can,
+// and turning what the mixer makes into that.
+use "../contracts/audio_types.npk".*;
+use "../contracts/shared.npk".*;
+use "../codecs/wav.npk".{f32_of_q30};
+use "../dsp/resampler.npk".*;
+use "./pcm_io.npk".*;
+
+fixed int64:HW_REFINE = 3261088016i64;
+fixed int64:HW_PARAMS = 3261088017i64;
+fixed int64:SW_PARAMS = 3230155027i64;
+fixed int64:STATUS = 2157461792i64;
+fixed int64:DELAY = 2148024609i64;
+fixed int64:PREPARE = 16704i64;
+fixed int64:DROP = 16707i64;
+fixed int64:RESUME = 16711i64;
+fixed int64:WRITE_FRAMES = 1075331408i64;
+fixed int64:CARD_INFO = 2172146945i64;
+fixed int64:NEXT_DEVICE = 2147767600i64;
+fixed int64:PCM_INFO = 3240121649i64;
+// Where things stand in struct snd_pcm_hw_params
+fixed int64:HW_BYTES = 608i64;
+fixed int64:ACCESS_AT = 4i64;
+fixed int64:FORMAT_AT = 36i64;
+fixed int64:CHANNELS_AT = 284i64;
+fixed int64:RATE_AT = 296i64;
+fixed int64:PERIOD_AT = 320i64;
+fixed int64:BUFFER_AT = 368i64;
+fixed int64:ASKED_AT = 512i64;
+fixed int64:RW_INTERLEAVED = 3i64;
+fixed int64:STATE_XRUN = 4i64;
+fixed int64:STATE_SUSPENDED = 7i64;
+fixed int64:STATE_DISCONNECTED = 8i64;
+
+#[derive(Copy)]
+pub enum:DeviceFormat = { S32; S24; S24Packed; S16; F32; };
+fixed int64[5]:FORMATS = [10i64, 6i64, 32i64, 2i64, 14i64];
+fixed int64[5]:FORMAT_BYTES = [4i64, 4i64, 3i64, 2i64, 4i64];
+func:format_at = DeviceFormat(int64:k) pure never fails { pick (k) { (0i64) { pass DeviceFormat.S32; }, (1i64) { pass DeviceFormat.S24; }, (2i64) { pass DeviceFormat.S24Packed; }, (3i64) { pass DeviceFormat.S16; }, (*) { pass DeviceFormat.F32; } } };
+
+pub struct:AlsaOut<T> = {
+    T:io;
+    bool:good;
+    DeviceFormat:format; int64:sample_bytes; int64:channels; int64:rate; int64:period; int64:depth;
+    int64:mix_rate;
+    Shared:desk;                                // structures for the kernel, and behind them samples on their way
+    int64:waiting; int64:gone;                  // how many of these there are, and how many the device has taken
+    Resampler:resampler; List<int32>:half; List<int32>:ready;
+    int64:noise;                                // for dither
+    int64:gaps;                                 // how often there was nothing for the loudspeaker
+};
+fixed int64:DESK_WORDS = 33024i64;
+fixed int64:KEPT_AT = 128i64;                   // words
+fixed int64:SAMPLES_AT = 2048i64;               // bytes
+fixed int64:MOST_WAITING = 8192i64;             // samples of each channel
+
+// --- What the device can
+func:clear_wish = NIL(Shared:d) never fails {
+    drop clear_block(d, 0i64, HW_BYTES / 8i64);
+    int64:i = 0i64;
+    // Every access, every format, every size
+    while (i < 24i64) decreases (24i64 - i) { drop put_at(d, ACCESS_AT + (4i64 * i), 4i64, 4294967295i64); i = i + 1i64; }
+    i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { drop put_at(d, 260i64 + (12i64 * i) + 4i64, 4i64, 4294967295i64); i = i + 1i64; }
+    drop put_at(d, ASKED_AT, 4i64, 4294967295i64);
+    pass NIL;
+};
+func:refine<T: PcmIo> = bool(AlsaOut<T>->:a) never fails {
+    drop put_at(a.desk, ASKED_AT, 4i64, 4294967295i64);
+    pass (raw a.io.ioctl(HW_REFINE, a.desk.address)) >= 0i64;
+};
+func:one_of = bool(Shared:d, int64:mask_at, int64:k) never fails { pass (((raw get_at(d, mask_at + (4i64 * (k >> 5i64)), 4i64)) >> (k & 31i64)) & 1i64) == 1i64; };
+func:set_one = NIL(Shared:d, int64:mask_at, int64:k) never fails {
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop put_at(d, mask_at + (4i64 * i), 4i64, is (i == k >> 5i64) : 1i64 << (k & 31i64) : 0i64); i = i + 1i64; }
+    pass NIL;
+};
+// Of an interval: the nearest whole number to `wish` that is in it, or -1
+func:nearest_in = int64(Shared:d, int64:at, int64:wish) never fails {
+    int64:flags = raw get_at(d, at + 8i64, 4i64);
+    if ((flags & 8i64) != 0i64) { pass -1i64; }
+    int64:low = (raw get_at(d, at, 4i64)) + (flags & 1i64);
+    int64:high = (raw get_at(d, at + 4i64, 4i64)) - ((flags >> 1i64) & 1i64);
+    if (low > high) { pass -1i64; }
+    pass (raw between64(wish, low, high));
+};
+func:set_interval = NIL(Shared:d, int64:at, int64:v) never fails { drop put_at(d, at, 4i64, v); drop put_at(d, at + 4i64, 4i64, v); drop put_at(d, at + 8i64, 4i64, 4i64); pass NIL; };
+// Keeps what is known, so that a wish that isn't granted can be taken back
+func:keep_wish = NIL(Shared:d, bool:back) never fails {
+    int64:i = 0i64;
+    while (i < HW_BYTES / 8i64) decreases ((HW_BYTES / 8i64) - i) { if (back) { drop poke(d, i, raw peek(d, KEPT_AT + i)); } else { drop poke(d, KEPT_AT + i, raw peek(d, i)); } i = i + 1i64; }
+    pass NIL;
+};
+// The value of an interval that is nearest to `wish` and that the device agrees to, or -1. When a range begins with the wish, the kernel moves its beginning to the next value that is possible; and so with its end.
+func:agree<T: PcmIo> = int64(AlsaOut<T>->:a, int64:at, int64:wish) never fails {
+    drop keep_wish(a.desk, false);
+    int64:v = raw nearest_in(a.desk, at, wish);
+    if (v < 0i64) { pass -1i64; }
+    int64:above = raw first_from(a, at, v, true);
+    int64:below = raw first_from(a, at, v, false);
+    int64:k = 0i64;
+    while (k < 2i64) decreases (2i64 - k) {
+        // The nearer one first
+        bool:up = is ((above >= 0i64) && ((below < 0i64) || (above - v <= v - below))) : k == 0i64 : k == 1i64;
+        int64:w = is (up) : above : below;
+        if (w >= 0i64) {
+            drop set_interval(a.desk, at, w);
+            if (raw refine(a)) { if ((raw nearest_in(a.desk, at, w)) == w) { pass w; } }
+            drop keep_wish(a.desk, true);
+        }
+        k = k + 1i64;
+    }
+    pass -1i64;
+};
+func:first_from<T: PcmIo> = int64(AlsaOut<T>->:a, int64:at, int64:v, bool:up) never fails {
+    // Without what an open end would mean
+    drop put_at(a.desk, at + (is (up) : 0i64 : 4i64), 4i64, v);
+    int64:flags = raw get_at(a.desk, at + 8i64, 4i64);
+    drop put_at(a.desk, at + 8i64, 4i64, flags & (is (up) : 4294967294i64 : 4294967293i64));
+    int64:r = is (raw refine(a)) : raw nearest_in(a.desk, at, is (up) : 0i64 : 4294967295i64) : -1i64;
+    drop keep_wish(a.desk, true);
+    pass r;
+};
+func:negotiate<T: PcmIo> = bool(AlsaOut<T>->:a, int64:quantum, int64:depth) never fails {
+    drop clear_wish(a.desk);
+    if (!(raw refine(a))) { pass false; }
+    if (!(raw one_of(a.desk, ACCESS_AT, RW_INTERLEAVED))) { pass false; }
+    drop set_one(a.desk, ACCESS_AT, RW_INTERLEAVED);
+    if (!(raw refine(a))) { pass false; }
+    int64:k = 0i64;
+    while ((k < 5i64) && !(raw one_of(a.desk, FORMAT_AT, FORMATS[raw lower64(k, 4i64)]))) decreases (5i64 - k) { k = k + 1i64; }
+    if (k == 5i64) { pass false; }
+    a.format = raw format_at(k);
+    a.sample_bytes = FORMAT_BYTES[k];
+    drop set_one(a.desk, FORMAT_AT, FORMATS[k]);
+    if (!(raw refine(a))) { pass false; }
+    a.channels = raw agree(a, CHANNELS_AT, 2i64);
+    a.rate = raw agree(a, RATE_AT, a.mix_rate);
+    if ((a.channels < 1i64) || (a.channels > 32i64) || (a.rate < 4000i64) || (a.rate > 768000i64)) { pass false; }
+    a.period = raw agree(a, PERIOD_AT, raw higher64(32i64, (quantum * a.rate) / a.mix_rate));
+    a.depth = raw agree(a, BUFFER_AT, a.period * (raw between64(depth, 2i64, 16i64)));
+    if ((a.period < 1i64) || (a.depth < a.period)) { pass false; }
+    drop put_at(a.desk, ASKED_AT, 4i64, 4294967295i64);
+    if ((raw a.io.ioctl(HW_PARAMS, a.desk.address)) < 0i64) { pass false; }
+    // struct snd_pcm_sw_params: wake up when a period is free, and begin when all of it is filled
+    drop clear_block(a.desk, 0i64, 17i64);
+    drop put_at(a.desk, 4i64, 4i64, 1i64);
+    drop put_at(a.desk, 16i64, 8i64, a.period);
+    drop put_at(a.desk, 24i64, 8i64, 1i64);
+    drop put_at(a.desk, 32i64, 8i64, (a.depth / a.period) * a.period);
+    drop put_at(a.desk, 40i64, 8i64, a.depth);
+    int64:edge = a.depth;
+    while (edge < 1152921504606846976i64) decreases (2305843009213693952i64 - edge) { edge = 2i64 * edge; }
+    drop put_at(a.desk, 64i64, 8i64, edge);
+    if ((raw a.io.ioctl(SW_PARAMS, a.desk.address)) < 0i64) { pass false; }
+    pass (raw a.io.ioctl(PREPARE, 0i64)) >= 0i64;
+};
+// `quantum` is how many samples the mixer makes at once, and `depth` how many of these should wait
+pub func:alsa_out<T: PcmIo> = AlsaOut<T>(move T:io, int64:mix_rate, int64:quantum, int64:depth) never fails {
+    AlsaOut<T>:a = AlsaOut{ io: move(io), good: false, format: DeviceFormat.S32, sample_bytes: 4i64, channels: 2i64, rate: mix_rate, period: 256i64, depth: 512i64, mix_rate: mix_rate, desk: raw share(DESK_WORDS),
+        waiting: 0i64, gone: 0i64, resampler: raw new_resampler(mix_rate, mix_rate, 2i64), half: raw list_init::<int32>(4096i64), ready: raw list_init::<int32>(4096i64), noise: 1i64, gaps: 0i64 };
+    a.good = ((a.desk.count > 0i64) && (raw negotiate(@a, quantum, depth)));
+    if (a.good && (a.rate != mix_rate)) {
+        // Room for all that there will ever be: who plays doesn't ask for memory
+        a.resampler = raw new_resampler(mix_rate, a.rate, 2i64);
+        drop list_reserve(@a.resampler.past, 2i64 * (quantum + (2i64 * a.resampler.taps)));
+        drop list_reserve(@a.half, 2i64 * quantum);
+        drop list_reserve(@a.ready, 2i64 * (((quantum * a.rate) / mix_rate) + a.resampler.taps));
+    }
+    pass move(a);
+};
+
+// --- Samples
+// Two small random numbers, one after the other, whose sum hides what 16 bits can't say: it becomes a little noise instead of a rough sound
+func:dithered<T: PcmIo> = int64(AlsaOut<T>->:a, int64:v) never fails {
+    a.noise = ((a.noise * 1664525i64) + 1013904223i64) & 4294967295i64;
+    int64:n = (a.noise >> 17i64) + ((a.noise & 65535i64) >> 1i64) - 32768i64;
+    pass (raw between64((v + n + 16384i64) >> 15i64, -32768i64, 32767i64));
+};
+func:put_sample<T: PcmIo> = NIL(AlsaOut<T>->:a, int64:at, int64:v) never fails {
+    pick (a.format) {
+        (DeviceFormat.S32) { drop put_at(a.desk, at, 4i64, raw between64(v << 1i64, -2147483648i64, 2147483647i64)); },
+        (DeviceFormat.S24) { drop put_at(a.desk, at, 4i64, raw between64((v + 64i64) >> 7i64, -8388608i64, 8388607i64)); },
+        (DeviceFormat.S24Packed) { drop put_at(a.desk, at, 3i64, raw between64((v + 64i64) >> 7i64, -8388608i64, 8388607i64)); },
+        (DeviceFormat.S16) { drop put_at(a.desk, at, 2i64, raw dithered(a, v)); },
+        (*) { drop put_at(a.desk, at, 4i64, raw f32_of_q30(v)); }
+    }
+    pass NIL;
+};
+// The mixer's samples, one in each word, for the device. Only when all of those before are gone.
+pub func:alsa_fill<T: PcmIo> = NIL(AlsaOut<T>->:a, fixed int64[]:words) never fails {
+    drop list_clear(@a.ready);
+    int64:i = 0i64;
+    if (a.rate == a.mix_rate) { while (i < words.len) decreases (words.len - i) { drop list_push(@a.ready, (raw left_of(words[i])) =>! int32); drop list_push(@a.ready, (raw right_of(words[i])) =>! int32); i = i + 1i64; } }
+    else {
+        drop list_clear(@a.half);
+        while (i < words.len) decreases (words.len - i) { drop list_push(@a.half, (raw left_of(words[i])) =>! int32); drop list_push(@a.half, (raw right_of(words[i])) =>! int32); i = i + 1i64; }
+        drop resample(@a.resampler, a.half[0i64...a.half.count], @a.ready);
+    }
+    a.gone = 0i64;
+    a.waiting = raw lower64(a.ready.count / 2i64, MOST_WAITING / ((a.channels + 1i64) / 2i64));
+    i = 0i64;
+    while (i < a.waiting) decreases (a.waiting - i) {
+        int64:l = a.ready[2i64 * i] => int64;
+        int64:r = a.ready[(2i64 * i) + 1i64] => int64;
+        int64:at = SAMPLES_AT + (i * a.channels * a.sample_bytes);
+        if (a.channels == 1i64) { drop put_sample(a, at, (l + r) >> 1i64); }
+        else {
+            drop put_sample(a, at, l);
+            drop put_sample(a, at + a.sample_bytes, r);
+            int64:c = 2i64;
+            while (c < a.channels) decreases (a.channels - c) { drop put_at(a.desk, at + (c * a.sample_bytes), a.sample_bytes, 0i64); c = c + 1i64; }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+#[derive(Copy)]
+pub enum:AlsaStep = { Empty; Full; Gone; };     // everything is with the device; it has no room now; it isn't there any more
+func:state_of<T: PcmIo> = int64(AlsaOut<T>->:a) never fails {
+    // Nothing that the kernel leaves as it was may be taken for an answer
+    drop clear_block(a.desk, 0i64, 19i64);
+    if ((raw a.io.ioctl(STATUS, a.desk.address)) < 0i64) { pass STATE_DISCONNECTED; }
+    pass (raw get_at(a.desk, 0i64, 4i64));
+};
+pub func:alsa_push<T: PcmIo> = AlsaStep(AlsaOut<T>->:a) never fails {
+    int64:turns = 0i64;
+    while (a.gone < a.waiting) decreases (1000i64 - turns) {
+        turns = turns + 1i64;
+        if (turns > 900i64) { pass AlsaStep.Gone; }
+        // struct snd_xferi
+        drop put_at(a.desk, 0i64, 8i64, 0i64);
+        drop put_at(a.desk, 8i64, 8i64, a.desk.address + SAMPLES_AT + (a.gone * a.channels * a.sample_bytes));
+        drop put_at(a.desk, 16i64, 8i64, a.waiting - a.gone);
+        int64:r = raw a.io.ioctl(WRITE_FRAMES, a.desk.address);
+        if (r == PCM_LATER) { pass AlsaStep.Full; }
+        if (r >= 0i64) {
+            int64:n = raw get_at(a.desk, 0i64, 8i64);
+            if ((n < 0i64) || (n > a.waiting - a.gone)) { pass AlsaStep.Gone; }
+            a.gone = a.gone + n;
+            continue;
+        }
+        int64:state = raw state_of(a);
+        if (state == STATE_XRUN) { a.gaps = a.gaps + 1i64; if ((raw a.io.ioctl(PREPARE, 0i64)) < 0i64) { pass AlsaStep.Gone; } }
+        else if (state == STATE_SUSPENDED) {
+            int64:back = raw a.io.ioctl(RESUME, 0i64);
+            if (back == PCM_LATER) { pass AlsaStep.Full; }
+            if (back < 0i64) { if ((raw a.io.ioctl(PREPARE, 0i64)) < 0i64) { pass AlsaStep.Gone; } }
+        }
+        else { pass AlsaStep.Gone; }
+    }
+    pass AlsaStep.Empty;
+};
+// How many of the mixer's samples are still on their way to the loudspeaker
+pub func:alsa_waiting<T: PcmIo> = int64(AlsaOut<T>->:a) never fails {
+    drop put_at(a.desk, 0i64, 8i64, 0i64);
+    int64:late = 0i64;
+    if ((raw a.io.ioctl(DELAY, a.desk.address)) >= 0i64) { late = raw between64(raw get_at(a.desk, 0i64, 8i64), 0i64, 1048576i64); }
+    late = late + (a.waiting - a.gone);
+    if (a.rate == a.mix_rate) { pass late; }
+    pass ((late * a.mix_rate) / a.rate) + RESAMPLER_DELAY;
+};
+pub fixed int64:RESAMPLER_DELAY = 70i64;
+pub func:alsa_close<T: PcmIo> = NIL(AlsaOut<T>->:a) never fails {
+    if (a.good) { discard(raw a.io.ioctl(DROP, 0i64)); }
+    drop a.io.hang_up();
+    drop unshare(a.desk);
+    a.desk = Shared{ address: 0i64, count: 0i64 };
+    a.good = false;
+    pass NIL;
+};
+
+// --- Which devices there are
+#[derive(Copy)]
+pub struct:SoundDevice = { int64:card; int64:device; uint8[128]:name; int64:name_len; };        // "CARD, DEVICE"
+func:add_name = NIL(SoundDevice->:v, Shared:d, int64:at, int64:most) never fails {
+    int64:n = 0i64;
+    while ((n < most) && (v.name_len < 128i64)) decreases (most - n) {
+        int64:c = raw get_at(d, at + n, 1i64);
+        if (c == 0i64) { break; }
+        v.name[v.name_len] = is ((c >= 32i64) && (c < 127i64)) : c =>! uint8 : 63u8;
+        v.name_len = v.name_len + 1i64;
+        n = n + 1i64;
+    }
+    pass NIL;
+};
+pub func:sound_devices = List<SoundDevice>() never fails {
+    List<SoundDevice>:l = raw list_init::<SoundDevice>(4i64);
+    Shared:d = raw share(256i64);
+    int64:card = 0i64;
+    while (card < 32i64) decreases (32i64 - card) {
+        SysPcm:c = raw sys_control(card);
+        if (c.handle >= 0i64) {
+            SoundDevice:v = SoundDevice{ card: card, device: 0i64, name: [], name_len: 0i64 };
+            drop clear_block(d, 0i64, 64i64);
+            if ((raw c.ioctl(CARD_INFO, d.address)) >= 0i64) { drop add_name(@v, d, 40i64, 32i64); }
+            int64:device = -1i64;
+            int64:turns = 0i64;
+            while (turns < 32i64) decreases (32i64 - turns) {
+                turns = turns + 1i64;
+                drop put_at(d, 0i64, 4i64, device);
+                if ((raw c.ioctl(NEXT_DEVICE, d.address)) < 0i64) { break; }
+                device = raw get_at(d, 0i64, 4i64);
+                if (device > 255i64) { break; }
+                drop clear_block(d, 0i64, 64i64);
+                drop put_at(d, 0i64, 4i64, device);
+                // stream 0: one that plays
+                if ((raw c.ioctl(PCM_INFO, d.address)) >= 0i64) {
+                    SoundDevice:w = v;
+                    w.device = device;
+                    if (w.name_len <= 126i64) { w.name[w.name_len] = 44u8; w.name[w.name_len + 1i64] = 32u8; w.name_len = w.name_len + 2i64; }
+                    drop add_name(@w, d, 80i64, 80i64);
+                    drop list_push(@l, w);
+                }
+            }
+            drop c.hang_up();
+        }
+        card = card + 1i64;
+    }
+    drop unshare(d);
+    pass move(l);
+};

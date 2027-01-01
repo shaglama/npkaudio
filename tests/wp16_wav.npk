@@ -1,0 +1,77 @@
+mod:wp16_wav;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/codecs/wav.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:signed32 = int64(fixed uint8[]:b, int64:at) never fails {
+    int64:v = (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64);
+    pass (is (v >= 2147483648i64) : v - 4294967296i64 : v);
+};
+func:codec_at = AudioCodec(int64:k) pure never fails {
+    pick (k) { (0i64) { pass AudioCodec.PcmU8; }, (1i64) { pass AudioCodec.PcmS16; }, (2i64) { pass AudioCodec.PcmS24; }, (3i64) { pass AudioCodec.PcmS32; }, (4i64) { pass AudioCodec.PcmF32; }, (*) { pass AudioCodec.Adpcm; } }
+};
+// Each case is a WAV file, which is read: the answer is a status, and then what it says and its samples. Or n[0] is 1, and the bytes are samples that become a file: n[1] is what kind, n[2] the rate, n[3] says how many
+// channels and n[4] how many samples of each the file is said to have.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    List<int32>:out = raw list_init::<int32>(8192i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:f = b[c.from...c.to];
+        o.n = 0i64;
+        drop list_clear(@out);
+        if (c.n[0i64] == 1i64) {
+            List<uint8>:w = raw list_init::<uint8>(1024i64);
+            bool:good = raw wav_begin(@w, raw codec_at(c.n[1i64]), c.n[2i64], c.n[3i64], c.n[4i64]);
+            int64:i = 0i64;
+            while (i + 4i64 <= f.len) decreases (f.len - i) { drop list_push(@out, (raw signed32(f, i)) =>! int32); i = i + 4i64; }
+            int64:count = out.count;
+            drop wav_encode(@w, raw codec_at(c.n[1i64]), out[0i64...count]);
+            drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, w[0i64...w.count]);
+            continue;
+        }
+        WavInfo:q = raw wav_open(f);
+        int64[9]:v = [q.codec =>! int64, q.rate, q.channels, q.block, q.block_frames, q.frames, q.data_from, q.data_bytes, q.mask];
+        int64:i = 0i64;
+        while (i < 9i64) decreases (9i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+        int64:n = 0i64;
+        if (q.status == AudioStatus.Ok) {
+            int64:to = is (q.data_bytes < 0i64) : f.len : raw lower64(q.data_from + q.data_bytes, f.len);
+            // In two parts, as a stream comes
+            int64:first = q.block * (((to - q.data_from) / q.block) / 3i64);
+            n = raw wav_decode(@q, f[q.data_from...(q.data_from + first)], 4611686018427387904i64, @out);
+            n = n + (raw wav_decode(@q, f[(q.data_from + first)...to], 4611686018427387904i64, @out));
+            i = 0i64;
+            while (i < out.count) decreases (out.count - i) { drop put32(@o, out[i] => int64); i = i + 1i64; }
+        }
+        drop answer(q.status =>! int64, n, 0i64, 0i64, o.bytes[0i64...o.n]);
+    }
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) { if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); } exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

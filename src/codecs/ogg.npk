@@ -1,0 +1,113 @@
+mod:ogg;
+
+// Ogg (RFC 3533): pages of up to 65,307 bytes, each with a checksum, and packets that are laid into them in parts of 255 bytes. Several streams can take turns, and follow each other.
+use "../contracts/audio_types.npk".*;
+
+pub struct:OggPage = {
+    AudioStatus:status;                         // NotThis where no page begins, MoreBytes where it isn't whole
+    int64:at; int64:table; int64:segments; int64:body; int64:stop;      // `segments` sizes begin at `table`, and the packets at `body`
+    bool:continued; bool:first; bool:last;      // it begins with the rest of a packet; its stream begins here; or ends here
+    int64:granule;                              // what time it is at the end of the last packet that ends here, or -1
+    int64:serial; int64:number;
+};
+func:le32 = int64(fixed uint8[]:b, int64:at) never fails {
+    pass (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64);
+};
+// What stands at `at`. The checksum is for ogg_page_good.
+pub func:ogg_page = OggPage(fixed uint8[]:b, int64:at) never fails {
+    OggPage:p = OggPage{ status: AudioStatus.NotThis, at: at, table: at + 27i64, segments: 0i64, body: at, stop: at, continued: false, first: false, last: false, granule: -1i64, serial: 0i64, number: 0i64 };
+    if ((at < 0i64) || (at > b.len)) { pass p; }
+    uint8[4]:name = [79u8, 103u8, 103u8, 83u8];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        if (at + i >= b.len) { p.status = AudioStatus.MoreBytes; pass p; }
+        if (b[at + i] != name[i]) { pass p; }
+        i = i + 1i64;
+    }
+    if (at + 27i64 > b.len) { p.status = AudioStatus.MoreBytes; pass p; }
+    if (b[at + 4i64] != 0u8) { pass p; }
+    int64:flags = b[at + 5i64] => int64;
+    p.continued = ((flags & 1i64) != 0i64);
+    p.first = ((flags & 2i64) != 0i64);
+    p.last = ((flags & 4i64) != 0i64);
+    int64:high = raw le32(b, at + 10i64);
+    p.granule = is (high >= 2147483648i64) : -1i64 : (raw le32(b, at + 6i64)) | (high << 32i64);
+    p.serial = raw le32(b, at + 14i64);
+    p.number = raw le32(b, at + 18i64);
+    p.segments = b[at + 26i64] => int64;
+    p.body = at + 27i64 + p.segments;
+    p.stop = p.body;
+    i = 0i64;
+    while (i < p.segments) decreases (p.segments - i) {
+        if (p.table + i >= b.len) { p.status = AudioStatus.MoreBytes; pass p; }
+        p.stop = p.stop + (b[p.table + i] => int64);
+        i = i + 1i64;
+    }
+    p.status = is (p.stop <= b.len) : AudioStatus.Ok : AudioStatus.MoreBytes;
+    pass p;
+};
+
+// A checksum of 32 bits, with the polynomial 0x04C11DB7. The table has what each byte does to it
+pub struct:OggSums = { int64[256]:table; };
+pub func:ogg_sums = OggSums() never fails {
+    OggSums:s = OggSums{ table: [] };
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) {
+        int64:v = i << 24i64;
+        int64:k = 0i64;
+        while (k < 8i64) decreases (8i64 - k) { v = is ((v & 2147483648i64) != 0i64) : ((v << 1i64) ^ 79764919i64) & 4294967295i64 : v << 1i64; k = k + 1i64; }
+        s.table[i] = v;
+        i = i + 1i64;
+    }
+    pass s;
+};
+pub func:ogg_page_good = bool(OggSums->:s, fixed uint8[]:b, OggPage->:p) never fails {
+    if (p.status != AudioStatus.Ok) { pass false; }
+    int64:v = 0i64;
+    int64:i = p.at;
+    while (i < p.stop) decreases (p.stop - i) {
+        // The sum itself counts as zeros
+        int64:x = is ((i >= p.at + 22i64) && (i < p.at + 26i64)) : 0i64 : b[i] => int64;
+        v = ((v << 8i64) & 4294967295i64) ^ s.table[((v >> 24i64) ^ x) & 255i64];
+        i = i + 1i64;
+    }
+    pass v == (raw le32(b, p.at + 22i64));
+};
+// The first page that begins at `at` or behind it. Where something else stands, only one whose checksum is right counts.
+pub func:ogg_find = OggPage(OggSums->:s, fixed uint8[]:b, int64:at) never fails {
+    OggPage:p = raw ogg_page(b, at);
+    int64:k = at;
+    while ((p.status == AudioStatus.NotThis) && (k < b.len)) decreases (b.len - k) {
+        k = k + 1i64;
+        while ((k < b.len) && (raw is_other(b, k))) decreases (b.len - k) { k = k + 1i64; }
+        p = raw ogg_page(b, k);
+        if (p.status == AudioStatus.Ok) { if (!(raw ogg_page_good(s, b, @p))) { p.status = AudioStatus.NotThis; } }
+    }
+    pass p;
+};
+func:is_other = bool(fixed uint8[]:b, int64:k) never fails { pass b[k] != 79u8; };
+
+// --- Comments: NAME=value, as Opus and FLAC have them. `b` begins with who made the file, as OpusTags does behind its name.
+pub struct:CommentAt = { int64:from; int64:stop; };     // where the value is; from is -1 when there is none
+func:upper = uint8(uint8:c) pure never fails { pass (is ((c >= 97u8) && (c <= 122u8)) : c - 32u8 : c); };
+pub func:find_comment = CommentAt(fixed uint8[]:b, fixed uint8[]:name, int64:which) never fails {
+    CommentAt:none = CommentAt{ from: -1i64, stop: -1i64 };
+    if (b.len < 8i64) { pass none; }
+    int64:at = 4i64 + (raw le32(b, 0i64));
+    if (at + 4i64 > b.len) { pass none; }
+    int64:left = raw le32(b, at);
+    int64:skip = which;
+    at = at + 4i64;
+    while ((left > 0i64) && (at + 4i64 <= b.len)) decreases (b.len - at) {
+        int64:n = raw le32(b, at);
+        at = at + 4i64;
+        if (n > b.len - at) { pass none; }
+        bool:same = ((n > name.len) && (name.len > 0i64));
+        int64:i = 0i64;
+        while (same && (i < name.len)) decreases (name.len - i) { same = ((raw upper(b[at + i])) == (raw upper(name[i]))); i = i + 1i64; }
+        if (same) { if (b[at + name.len] == 61u8) { if (skip == 0i64) { pass CommentAt{ from: at + name.len + 1i64, stop: at + n }; } skip = skip - 1i64; } }
+        at = at + n;
+        left = left - 1i64;
+    }
+    pass none;
+};

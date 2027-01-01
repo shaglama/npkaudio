@@ -1,0 +1,1138 @@
+mod:opus_silk;
+
+// SILK, the half of Opus for speech (RFC 6716, section 4.2): pulses, sent through a filter for the voice and one for the mouth. Every sample is the same as that of libopus, also when packets are lost; the numbers have the
+// fractional bits that they have there, and that is why each is cut in just the same places. What a frame sounds like depends on all before it, so that all of this is state.
+//
+// Follows libopus, Copyright 2006-2011 Skype Limited; the conditions are in docs/OPUS-LICENSE.txt.
+use "../contracts/audio_types.npk".*;
+use "./opus_range.npk".*;
+use "./opus_tables.npk".*;
+
+fixed int64:MOST_SPEECH = 320i64;               // samples of a frame: 20 ms at 16 kHz
+fixed int64:KEPT_SPEECH = 480i64;
+
+// --- Arithmetic with 32 bits, some of which go over the edge in a stream that is broken
+func:to32 = int64(int64:v) pure never fails { pass (v << 32i64) >> 32i64; };
+func:to16 = int64(int64:v) pure never fails { pass (v << 48i64) >> 48i64; };
+func:in16 = int64(int64:v) pure never fails { pass (is (v > 32767i64) : 32767i64 : (is (v < -32768i64) : -32768i64 : v)); };
+func:in32 = int64(int64:v) pure never fails { pass (is (v > 2147483647i64) : 2147483647i64 : (is (v < -2147483648i64) : -2147483648i64 : v)); };
+func:near = int64(int64:v, int64:down) pure never fails { pass ((v >> (down - 1i64)) + 1i64) >> 1i64; };
+// a b / 2^16, where b has 16 bits
+func:part16 = int64(int64:a, int64:b) pure never fails { pass (a * b) >> 16i64; };
+func:size_of = int64(int64:v) pure never fails { pass (is (v < 0i64) : -v : v); };
+func:spare_bits = int64(int64:v) pure never fails { pass 31i64 - (raw bits_of(v)); };         // above a number below 2^31, without the sign
+// 2^places / v, nearly
+func:over = int64(int64:v, int64:places) pure never fails {
+    if (v == 0i64) { pass 0i64; }
+    int64:up = raw spare_bits(raw size_of(v));
+    int64:n = v << (up & 31i64);
+    int64:top = n >> 16i64;
+    if (top == 0i64) { pass 0i64; }
+    int64:first = 536870911i64 / top;
+    int64:wrong = (536870912i64 - (raw part16(n, raw to16(first)))) << 3i64;
+    int64:r = raw to32((first << 16i64) + (((raw to32(wrong)) * first) >> 16i64));
+    int64:down = 61i64 - up - places;
+    if (down <= 0i64) { pass (raw shifted_up(r, -down)); }
+    pass (is (down < 32i64) : r >> down : 0i64);
+};
+func:shifted_up = int64(int64:v, int64:n) pure never fails { pass (is (n > 31i64) : (is (v > 0i64) : 2147483647i64 : (is (v < 0i64) : -2147483648i64 : 0i64)) : raw in32(v << (n & 31i64))); };
+// a 2^places / b, nearly
+func:ratio = int64(int64:a, int64:b, int64:places) pure never fails {
+    if (b == 0i64) { pass 0i64; }
+    int64:a_up = raw spare_bits(raw size_of(a));
+    int64:b_up = raw spare_bits(raw size_of(b));
+    int64:x = a << (a_up & 31i64);
+    int64:y = b << (b_up & 31i64);
+    int64:top = y >> 16i64;
+    if (top == 0i64) { pass 0i64; }
+    int64:first = raw to16(536870911i64 / top);
+    int64:r = raw part16(x, first);
+    x = raw to32(x - (((y * r) >> 32i64) << 3i64));
+    r = raw to32(r + (raw part16(x, first)));
+    int64:down = 29i64 + a_up - b_up - places;
+    if (down < 0i64) { pass (raw shifted_up(r, -down)); }
+    pass (is (down < 32i64) : r >> down : 0i64);
+};
+// A root, within 10 per cent
+func:rough_root = int64(int64:v) pure never fails {
+    if (v <= 0i64) { pass 0i64; }
+    int64:zeros = 32i64 - (raw bits_of(v));
+    int64:down = 24i64 - zeros;
+    int64:rest = (is (down >= 0i64) : v >> (raw higher64(down, 0i64)) : v << (raw higher64(-down, 0i64))) & 127i64;
+    int64:y = (is ((zeros & 1i64) == 1i64) : 32768i64 : 46214i64) >> (zeros >> 1i64);
+    pass y + (raw part16(y, 213i64 * rest));
+};
+// 2^(v / 128)
+func:power_of = int64(int64:v) pure never fails {
+    if (v < 0i64) { pass 0i64; }
+    if (v >= 3967i64) { pass 2147483647i64; }
+    int64:r = 1i64 << (v >> 7i64);
+    int64:rest = v & 127i64;
+    int64:f = rest + (raw part16(rest * (128i64 - rest), -174i64));
+    pass (is (v < 2048i64) : r + ((r * f) >> 7i64) : r + ((r >> 7i64) * f));
+};
+func:next_seed = int64(int64:v) pure never fails { pass (raw to32(907633515i64 + (v * 196314165i64))); };
+struct:Energy = { int64:v; int64:down; };
+func:energy_of = Energy(fixed int64[]:x) never fails {
+    int64:down = (raw bits_of(x.len)) - 1i64;
+    int64:v = raw energy_at(x, x.len, down);
+    down = raw higher64(0i64, down + 3i64 - (32i64 - (raw bits_of(v))));
+    pass Energy{ v: raw energy_at(x, 0i64, down), down: down };
+};
+func:energy_at = int64(fixed int64[]:x, int64:first, int64:down) never fails {
+    int64:sum = first;
+    int64:i = 0i64;
+    int64:d = raw higher64(down, 0i64);
+    while (i + 1i64 < x.len) decreases (x.len - i) { sum = sum + (((x[i] * x[i]) + (x[i + 1i64] * x[i + 1i64])) >> d); i = i + 2i64; }
+    if (i < x.len) { sum = sum + ((x[i] * x[i]) >> d); }
+    pass sum;
+};
+// Everything goes `by` places to the front
+func:move_down = NIL(int64[]:x, int64:by) never fails {
+    int64:i = 0i64;
+    while (i + by < x.len) decreases (x.len - i) { x[i] = x[i + by]; i = i + 1i64; }
+    pass NIL;
+};
+
+// --- To 48 kHz: twice as many samples by two chains of all-pass filters, and for 8 and 12 kHz weights between those
+struct:SpeechRate = {
+    int64:rate; int64:late;                     // the new rate comes from this one, after so many samples
+    int64:step;                                 // from one new sample to the next, in 1/65536 of a doubled one; 0 before there is any
+    int64[6]:chain;
+    int64[8]:tail;
+    int64[16]:held;
+};
+func:speech_rate = SpeechRate(int64:rate) never fails {
+    // 1/6 and 1/4 and 1/3 of 48 kHz, doubled
+    pass SpeechRate{ rate: rate, late: is (rate == 8i64) : 0i64 : (is (rate == 12i64) : 4i64 : 7i64), step: is (rate == 8i64) : 21846i64 : (is (rate == 12i64) : 32768i64 : 43691i64), chain: [], tail: [], held: [] };
+};
+func:doubled = NIL(int64[6]->:c, fixed int64[]:x, int64[]:out) never fails {
+    int64:i = 0i64;
+    while (i < x.len) decreases (x.len - i) {
+        int64:v = x[i] << 10i64;
+        int64:k = 0i64;
+        while (k < 2i64) decreases (2i64 - k) {
+            int64:at = 3i64 * k;
+            int64:y = raw to32(v - (<-c)[at]);
+            int64:z = raw part16(y, is (k == 0i64) : EVEN_PASS[0i64] => int64 : ODD_PASS[0i64] => int64);
+            int64:one = raw to32((<-c)[at] + z);
+            (<-c)[at] = raw to32(v + z);
+            y = raw to32(one - (<-c)[at + 1i64]);
+            z = raw part16(y, is (k == 0i64) : EVEN_PASS[1i64] => int64 : ODD_PASS[1i64] => int64);
+            int64:two = raw to32((<-c)[at + 1i64] + z);
+            (<-c)[at + 1i64] = raw to32(one + z);
+            y = raw to32(two - (<-c)[at + 2i64]);
+            z = raw to32(y + (raw part16(y, is (k == 0i64) : EVEN_PASS[2i64] => int64 : ODD_PASS[2i64] => int64)));
+            one = raw to32((<-c)[at + 2i64] + z);
+            (<-c)[at + 2i64] = raw to32(two + z);
+            out[(2i64 * i) + k] = raw in16(raw near(one, 10i64));
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:between_two = int64(fixed int64[]:x, int64:place) never fails {
+    int64:a = 4i64 * place;
+    int64:b = 4i64 * (11i64 - place);
+    int64:v = (x[0i64] * (BETWEEN_12[a] => int64)) + (x[1i64] * (BETWEEN_12[a + 1i64] => int64)) + (x[2i64] * (BETWEEN_12[a + 2i64] => int64)) + (x[3i64] * (BETWEEN_12[a + 3i64] => int64))
+        + (x[4i64] * (BETWEEN_12[b + 3i64] => int64)) + (x[5i64] * (BETWEEN_12[b + 2i64] => int64)) + (x[6i64] * (BETWEEN_12[b + 1i64] => int64)) + (x[7i64] * (BETWEEN_12[b] => int64));
+    pass (raw in16(raw near(v, 15i64)));
+};
+// Up to 10 ms; the answer is how many samples there are now. `out` has room for 480.
+func:raised = int64(SpeechRate->:s, fixed int64[]:x, int64[]:out) never fails {
+    int64[328]:b = [];
+    int64:n = x.len;
+    if (n > 160i64) { pass 0i64; }
+    drop copy_over(s.tail[0i64...8i64], b[0i64...8i64]);
+    drop doubled(@s.chain, x, b[8i64...(8i64 + (2i64 * n))]);
+    int64:all = n << 17i64;
+    int64:at = 0i64;
+    int64:k = 0i64;
+    while ((at < all) && (k < out.len)) decreases (out.len - k) {
+        int64:first = at >> 16i64;
+        out[k] = raw between_two(b[first...(first + 8i64)], ((at & 65535i64) * 12i64) >> 16i64);
+        k = k + 1i64;
+        at = at + s.step;
+    }
+    drop copy_over(b[(2i64 * n)...((2i64 * n) + 8i64)], s.tail[0i64...8i64]);
+    pass k;
+};
+// A frame of speech, `x`, at 48 kHz. Behind the last sample of `x` nothing is needed; a few samples stay here until the next frame.
+func:to_48 = int64(SpeechRate->:s, fixed int64[]:x, int64[]:out) never fails {
+    int64:ms = s.rate;
+    int64:from_x = ms - s.late;
+    if ((x.len < ms) || (out.len < 48i64 * (x.len / ms))) { pass 0i64; }
+    drop copy_over(x[0i64...from_x], s.held[(s.late)...ms]);
+    int64:made = raw raised(s, s.held[0i64...ms], out[0i64...48i64]);
+    int64:left = x.len - ms;
+    int64:at = from_x;
+    while (left > 0i64) decreases left {
+        int64:n = raw lower64(left, 10i64 * ms);
+        made = made + (raw raised(s, x[at...(at + n)], out[made...out.len]));
+        at = at + n;
+        left = left - n;
+    }
+    drop copy_over(x[(x.len - s.late)...x.len], s.held[0i64...(s.late)]);
+    pass made;
+};
+
+// --- What one channel remembers
+fixed int64:QUIET = 0i64;
+fixed int64:VOICED = 2i64;
+struct:SpeechChannel = {
+    int64:rate;                                 // 8, 12 or 16 samples in a millisecond; 0 at first
+    int64:parts; int64:part; int64:frame;       // a frame has 2 or 4 parts of 5 ms
+    int64:memory; int64:order;
+    int64:packet_frames; int64:done;
+    bool:active0; bool:active1; bool:active2;
+    int64:spare;                                // which frames have a spare copy, a bit for each
+    // What was read of a frame
+    int64:kind; int64:offset_kind; int64[4]:gains; int64[17]:lines; int64:mix; int64:lag; int64:contour; int64:book; int64[4]:weights; int64:scale; int64:seed;
+    int64:read_kind; int64:read_lag;
+    // What the next one needs
+    bool:fresh; int64:last_lag; int64:last_gain; int64:last_kind; int64:lost; int64:loudness;
+    int64[16]:last_lines; int64[16]:mouth; List<int64>:heard; List<int64>:pulses;
+    // For what is lost: how to go on
+    int64:plc_rate; int64:plc_lag; int64[5]:plc_weights; int64[16]:plc_mouth; bool:plc_lost; int64:plc_seed; int64:plc_noise; int64:plc_energy; int64:plc_down; int64:plc_scale; int64[2]:plc_loudness; int64:plc_part; int64:plc_parts;
+    // and the noise behind the voice
+    int64:cng_rate; int64[16]:cng_lines; List<int64>:cng_pulses; int64[16]:cng_mouth; int64:cng_loudness; int64:cng_seed;
+    SpeechRate:up;
+};
+func:speech_channel = SpeechChannel() never fails {
+    pass SpeechChannel{ rate: 0i64, parts: 0i64, part: 0i64, frame: 0i64, memory: 0i64, order: 0i64, packet_frames: 0i64, done: 0i64, active0: false, active1: false, active2: false, spare: 0i64,
+        kind: 0i64, offset_kind: 0i64, gains: [], lines: [], mix: 0i64, lag: 0i64, contour: 0i64, book: 0i64, weights: [], scale: 0i64, seed: 0i64, read_kind: 0i64, read_lag: 0i64,
+        fresh: true, last_lag: 0i64, last_gain: 0i64, last_kind: 0i64, lost: 0i64, loudness: 65536i64, last_lines: [], mouth: [], heard: raw zeros(KEPT_SPEECH), pulses: raw zeros(MOST_SPEECH),
+        plc_rate: 0i64, plc_lag: 0i64, plc_weights: [], plc_mouth: [], plc_lost: false, plc_seed: 0i64, plc_noise: 0i64, plc_energy: 0i64, plc_down: 0i64, plc_scale: 0i64, plc_loudness: [65536i64, 65536i64], plc_part: 20i64, plc_parts: 2i64,
+        cng_rate: 0i64, cng_lines: [], cng_pulses: raw zeros(MOST_SPEECH), cng_mouth: [], cng_loudness: 0i64, cng_seed: 3176576i64, up: raw speech_rate(8i64) };
+};
+func:is_wide = bool(SpeechChannel->:c) never fails { pass c.rate == 16i64; };
+func:set_rate = NIL(SpeechChannel->:c, int64:rate) never fails {
+    c.part = 5i64 * rate;
+    c.frame = c.parts * c.part;
+    if (c.rate == rate) { pass NIL; }
+    c.up = raw speech_rate(rate);
+    c.memory = 20i64 * rate;
+    c.order = is (rate == 16i64) : 16i64 : 10i64;
+    c.rate = rate;
+    drop forget(c);
+    pass NIL;
+};
+// As if nothing had been said before
+func:forget = NIL(SpeechChannel->:c) never fails {
+    c.fresh = true;
+    c.last_lag = 100i64;
+    c.last_gain = 10i64;
+    c.last_kind = QUIET;
+    drop put_zeros(c.heard[0i64...KEPT_SPEECH]);
+    c.mouth = [];
+    pass NIL;
+};
+
+// --- Reading a frame
+struct:Entry = { int64:first; int64:second; int64:p; int64:q; };
+// For a pair of line frequencies: where their distributions are, and what the residual of the next one counts
+func:line_kinds = Entry(SpeechChannel->:c, int64:set, int64:i) never fails {
+    bool:wide = raw is_wide(c);
+    int64:e = NLSF_KINDS[(is (wide) : 160i64 : 0i64) + ((set * c.order) / 2i64) + (i / 2i64)] => int64;
+    int64:base = is (wide) : 72i64 : 0i64;
+    int64:p = (is (wide) : 18i64 : 0i64) + i;
+    pass Entry{ first: base + (9i64 * ((e >> 1i64) & 7i64)), second: base + (9i64 * ((e >> 5i64) & 7i64)), p: NLSF_PREDICT_Q8[p + ((e & 1i64) * (c.order - 1i64))] => int64,
+                q: NLSF_PREDICT_Q8[p + (((e >> 4i64) & 1i64) * (c.order - 1i64)) + 1i64] => int64 };
+};
+func:line_residual = int64(fixed uint8[]:b, RangeReader->:r, int64:at) never fails {
+    int64:v = raw symbol(b, r, NLSF_SECOND[at...(at + 9i64)]);
+    if (v == 0i64) { pass -4i64 - (raw symbol(b, r, NLSF_MORE[0i64...7i64])); }
+    if (v == 8i64) { pass 4i64 + (raw symbol(b, r, NLSF_MORE[0i64...7i64])); }
+    pass v - 4i64;
+};
+// How the first gain and the lag are told
+#[derive(Copy)]
+enum:Told = { ByItself; WithoutScale; AfterAnother; };
+func:read_settings = NIL(SpeechChannel->:c, fixed uint8[]:b, RangeReader->:r, bool:active, Told:how) never fails {
+    int64:v = is (active) : (raw symbol(b, r, KIND_ACTIVE[0i64...4i64])) + 2i64 : raw symbol(b, r, KIND_QUIET[0i64...2i64]);
+    c.kind = v >> 1i64;
+    c.offset_kind = v & 1i64;
+    if (how == Told.AfterAnother) { c.gains[0i64] = raw symbol(b, r, GAIN_CHANGE[0i64...41i64]); }
+    else {
+        int64:high = raw symbol(b, r, GAIN_HIGH[(8i64 * c.kind)...(8i64 * (c.kind + 1i64))]);
+        c.gains[0i64] = (8i64 * high) + (raw symbol(b, r, UNIFORM_8[0i64...8i64]));
+    }
+    int64:i = 1i64;
+    while (i < c.parts) decreases (c.parts - i) { c.gains[i] = raw symbol(b, r, GAIN_CHANGE[0i64...41i64]); i = i + 1i64; }
+    int64:at = (is (raw is_wide(c)) : 64i64 : 0i64) + (32i64 * (c.kind >> 1i64));
+    int64:set = raw symbol(b, r, NLSF_FIRST[at...(at + 32i64)]);
+    c.lines[0i64] = set;
+    i = 0i64;
+    while (i < c.order) decreases (c.order - i) {
+        Entry:e = raw line_kinds(c, set, i);
+        c.lines[i + 1i64] = raw line_residual(b, r, e.first);
+        c.lines[i + 2i64] = raw line_residual(b, r, e.second);
+        i = i + 2i64;
+    }
+    c.mix = is (c.parts == 4i64) : raw symbol(b, r, NLSF_BETWEEN[0i64...5i64]) : 4i64;
+    if (c.kind == VOICED) {
+        int64:change = 0i64;
+        if ((how == Told.AfterAnother) && (c.read_kind == VOICED)) { change = raw symbol(b, r, PITCH_CHANGE[0i64...21i64]); }
+        if (change > 0i64) { c.lag = raw to16(c.read_lag + change - 9i64); }
+        else {
+            int64:high = raw symbol(b, r, PITCH_LAG[0i64...32i64]);
+            int64:low = 0i64;
+            pick (c.rate) {
+                (8i64) { low = raw symbol(b, r, UNIFORM_4[0i64...4i64]); },
+                (12i64) { low = raw symbol(b, r, UNIFORM_6[0i64...6i64]); },
+                (*) { low = raw symbol(b, r, UNIFORM_8[0i64...8i64]); }
+            }
+            c.lag = (high * (c.rate >> 1i64)) + low;
+        }
+        c.read_lag = c.lag;
+        int64:k = raw contour_kind(c);
+        c.contour = raw symbol(b, r, CONTOURS[(CONTOURS_AT[k])...(CONTOURS_AT[k] + CONTOURS_WIDE[k])]);
+        c.book = raw symbol(b, r, LTP_PERIODICITY[0i64...3i64]);
+        i = 0i64;
+        while (i < c.parts) decreases (c.parts - i) {
+            c.weights[i] = raw symbol(b, r, LTP_GAINS[(8i64 * ((1i64 << c.book) - 1i64))...(8i64 * ((2i64 << c.book) - 1i64))]);
+            i = i + 1i64;
+        }
+        c.scale = is (how == Told.ByItself) : raw symbol(b, r, LTP_SCALE[0i64...3i64]) : 0i64;
+    }
+    c.read_kind = c.kind;
+    c.seed = raw symbol(b, r, UNIFORM_4[0i64...4i64]);
+    pass NIL;
+};
+fixed int64[4]:CONTOURS_AT = [0i64, 3i64, 14i64, 26i64];
+fixed int64[4]:CONTOURS_WIDE = [3i64, 11i64, 12i64, 34i64];
+fixed int64[4]:LAGS_AT = [0i64, 6i64, 50i64, 74i64];
+func:contour_kind = int64(SpeechChannel->:c) never fails { pass (is (c.rate == 8i64) : 0i64 : 2i64) + (is (c.parts == 4i64) : 1i64 : 0i64); };
+
+// Pulses of a block of 16 samples: how many are in the first half, then in the first half of that, and so on
+func:first_half = int64(fixed uint8[]:b, RangeReader->:r, int64:all, int64:size) never fails {
+    if (all <= 0i64) { pass 0i64; }
+    int64:at = (152i64 * size) + (SHELL_AT[raw lower64(all, 16i64)] => int64);
+    pass (raw symbol(b, r, SHELL[at...(at + (raw lower64(all, 16i64)) + 1i64)]));
+};
+func:read_block = NIL(fixed uint8[]:b, RangeReader->:r, int64[]:x, int64:all) never fails {
+    int64[2]:e = [];
+    e[0i64] = raw first_half(b, r, all, 3i64);
+    e[1i64] = all - e[0i64];
+    int64:i = 0i64;
+    while (i < 2i64) decreases (2i64 - i) {
+        int64[2]:q = [];
+        q[0i64] = raw first_half(b, r, e[i], 2i64);
+        q[1i64] = e[i] - q[0i64];
+        int64:j = 0i64;
+        while (j < 2i64) decreases (2i64 - j) {
+            int64[2]:p = [];
+            p[0i64] = raw first_half(b, r, q[j], 1i64);
+            p[1i64] = q[j] - p[0i64];
+            int64:k = 0i64;
+            while (k < 2i64) decreases (2i64 - k) {
+                int64:at = (8i64 * i) + (4i64 * j) + (2i64 * k);
+                x[at] = raw first_half(b, r, p[k], 0i64);
+                x[at + 1i64] = p[k] - x[at];
+                k = k + 1i64;
+            }
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// `x` has room for 320 pulses.
+func:read_pulses = NIL(SpeechChannel->:c, fixed uint8[]:b, RangeReader->:r, int64[]:x) never fails {
+    int64:level = raw symbol(b, r, RATE_LEVELS[(9i64 * (c.kind >> 1i64))...(9i64 * ((c.kind >> 1i64) + 1i64))]);
+    int64:blocks = (c.frame + 15i64) >> 4i64;
+    int64[20]:sums = [];
+    int64[20]:lows = [];
+    int64:i = 0i64;
+    while (i < blocks) decreases (blocks - i) {
+        int64:n = raw symbol(b, r, PULSES[(18i64 * level)...(18i64 * (level + 1i64))]);
+        int64:low = 0i64;
+        while ((n == 17i64) && (low < 10i64)) decreases (10i64 - low) {
+            low = low + 1i64;
+            n = raw symbol(b, r, PULSES[(162i64 + (is (low == 10i64) : 1i64 : 0i64))...180i64]);
+        }
+        sums[i] = n;
+        lows[i] = low;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < blocks) decreases (blocks - i) {
+        if (sums[i] > 0i64) { drop read_block(b, r, x[(16i64 * i)...(16i64 * (i + 1i64))], sums[i]); } else { drop put_zeros(x[(16i64 * i)...(16i64 * (i + 1i64))]); }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < blocks) decreases (blocks - i) {
+        int64:k = 16i64 * i;
+        while ((lows[i] > 0i64) && (k < 16i64 * (i + 1i64))) decreases ((16i64 * (i + 1i64)) - k) {
+            int64:v = x[k];
+            int64:j = lows[i];
+            while (j > 0i64) decreases j { v = (2i64 * v) + (raw symbol(b, r, LOWEST_BIT[0i64...2i64])); j = j - 1i64; }
+            x[k] = raw to16(v);
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    int64:base = 7i64 * (c.offset_kind + (2i64 * c.kind));
+    int16[2]:two = [0i16, 0i16];
+    while (i < blocks) decreases (blocks - i) {
+        if ((sums[i] > 0i64) || (lows[i] > 0i64)) {
+            two[0i64] = SIGNS[base + (raw lower64(sums[i], 6i64))];
+            int64:k = 16i64 * i;
+            while (k < 16i64 * (i + 1i64)) decreases ((16i64 * (i + 1i64)) - k) {
+                if (x[k] > 0i64) { if ((raw symbol(b, r, two[0i64...2i64])) == 0i64) { x[k] = -x[k]; } }
+                k = k + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- What the settings mean
+struct:SpeechShape = { int64[4]:gains; int64[4]:lags; int64[16]:early; int64[16]:late; int64[20]:weights; int64:scale; };        // the mouth of the first half, and of the second
+func:line_frequencies = NIL(SpeechChannel->:c, int64[]:f) never fails {
+    bool:wide = raw is_wide(c);
+    int64:n = c.order;
+    int64[16]:x = [];
+    int64:set = c.lines[0i64];
+    int64:step = is (wide) : 9830i64 : 11796i64;
+    int64:out = 0i64;
+    int64:i = n - 1i64;
+    while (i >= 0i64) decreases (i + 1i64) {
+        Entry:e = raw line_kinds(c, set, i - (i & 1i64));
+        int64:guess = (out * (is ((i & 1i64) == 0i64) : e.p : e.q)) >> 8i64;
+        int64:v = c.lines[i + 1i64] << 10i64;
+        if (v > 0i64) { v = v - 102i64; } else if (v < 0i64) { v = v + 102i64; }
+        out = guess + (raw part16(v, step));
+        x[i] = raw to16(out);
+        i = i - 1i64;
+    }
+    int64:base = (is (wide) : 320i64 : 0i64) + (set * n);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:w = raw higher64(NLSF_WEIGHTS_Q9[base + i] => int64, 1i64);
+        f[i] = raw between64(((x[i] << 14i64) / w) + ((NLSF_FIRST_Q8[base + i] => int64) << 7i64), 0i64, 32767i64);
+        i = i + 1i64;
+    }
+    drop keep_apart(f, NLSF_LEAST_Q15[(is (wide) : 11i64 : 0i64)...(is (wide) : 28i64 : 11i64)], n);
+    pass NIL;
+};
+// Frequencies that are too near to each other make the filter ring for ever
+func:keep_apart = NIL(int64[]:f, fixed int16[]:least, int64:n) never fails {
+    int64:round = 0i64;
+    while (round < 20i64) decreases (20i64 - round) {
+        int64:worst = f[0i64] - (least[0i64] => int64);
+        int64:at = 0i64;
+        int64:i = 1i64;
+        while (i < n) decreases (n - i) {
+            int64:d = f[i] - (f[i - 1i64] + (least[i] => int64));
+            if (d < worst) { worst = d; at = i; }
+            i = i + 1i64;
+        }
+        int64:last = 32768i64 - (f[n - 1i64] + (least[n] => int64));
+        if (last < worst) { worst = last; at = n; }
+        if (worst >= 0i64) { pass NIL; }
+        if (at == 0i64) { f[0i64] = least[0i64] => int64; }
+        else if (at == n) { f[n - 1i64] = 32768i64 - (least[n] => int64); }
+        else {
+            int64:low = 0i64;
+            int64:k = 0i64;
+            while (k < at) decreases (at - k) { low = low + (least[k] => int64); k = k + 1i64; }
+            int64:half = (least[at] => int64) >> 1i64;
+            low = low + half;
+            int64:high = 32768i64;
+            k = n;
+            while (k > at) decreases k { high = high - (least[k] => int64); k = k - 1i64; }
+            high = high - half;
+            int64:sum = f[at - 1i64] + f[at];
+            int64:middle = (sum >> 1i64) + (sum & 1i64);
+            middle = is (low > high) : (raw between64(middle, high, low)) : (raw between64(middle, low, high));
+            f[at - 1i64] = middle - half;
+            f[at] = f[at - 1i64] + (least[at] => int64);
+        }
+        round = round + 1i64;
+    }
+    // That didn't help: in order, and then from both ends
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) {
+        int64:v = f[i];
+        int64:k = i;
+        while ((k > 0i64) && (raw is_larger(f, k - 1i64, v))) decreases k { f[k] = f[k - 1i64]; k = k - 1i64; }
+        f[k] = v;
+        i = i + 1i64;
+    }
+    f[0i64] = raw higher64(f[0i64], least[0i64] => int64);
+    i = 1i64;
+    while (i < n) decreases (n - i) { f[i] = raw higher64(f[i], raw in16(f[i - 1i64] + (least[i] => int64))); i = i + 1i64; }
+    f[n - 1i64] = raw lower64(f[n - 1i64], 32768i64 - (least[n] => int64));
+    i = n - 2i64;
+    while (i >= 0i64) decreases (i + 1i64) { f[i] = raw lower64(f[i], f[i + 1i64] - (least[i + 1i64] => int64)); i = i - 1i64; }
+    pass NIL;
+};
+func:is_larger = bool(fixed int64[]:f, int64:k, int64:v) never fails { pass f[k] > v; };
+
+// Half of the filter's zeros, on the unit circle
+func:polynomial = NIL(int64[]:p, fixed int64[]:cosines, int64:first, int64:n) never fails {
+    p[0i64] = 65536i64;
+    p[1i64] = -cosines[first];
+    int64:k = 1i64;
+    while (k < n) decreases (n - k) {
+        int64:f = cosines[first + (2i64 * k)];
+        p[k + 1i64] = raw to32((2i64 * p[k - 1i64]) - (raw to32(raw near(f * p[k], 16i64))));
+        int64:i = k;
+        while (i > 1i64) decreases i { p[i] = raw to32(p[i] + p[i - 2i64] - (raw to32(raw near(f * p[i - 1i64], 16i64)))); i = i - 1i64; }
+        p[1i64] = raw to32(p[1i64] - f);
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+fixed int64[16]:WIDE_ORDER = [0i64, 15i64, 8i64, 7i64, 4i64, 11i64, 12i64, 3i64, 2i64, 13i64, 10i64, 5i64, 6i64, 9i64, 14i64, 1i64];
+fixed int64[10]:SMALL_ORDER = [0i64, 9i64, 6i64, 3i64, 4i64, 5i64, 8i64, 1i64, 2i64, 7i64];
+// From line frequencies to the weights of the filter
+func:mouth_of = NIL(fixed int64[]:f, int64:n, int64[]:a) never fails {
+    int64[16]:cosines = [];
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:v = raw between64(f[k], 0i64, 32767i64);
+        int64:at = v >> 8i64;
+        int64:c = LSF_COSINE_Q12[at] => int64;
+        int64:d = (LSF_COSINE_Q12[at + 1i64] => int64) - c;
+        cosines[is (n == 16i64) : WIDE_ORDER[k & 15i64] : SMALL_ORDER[raw lower64(k, 9i64)]] = raw near((c << 8i64) + (d * (v & 255i64)), 4i64);
+        k = k + 1i64;
+    }
+    int64:half = n >> 1i64;
+    int64[9]:p = [];
+    int64[9]:q = [];
+    drop polynomial(p[0i64...9i64], cosines[0i64...16i64], 0i64, half);
+    drop polynomial(q[0i64...9i64], cosines[0i64...16i64], 1i64, half);
+    int64[16]:x = [];
+    k = 0i64;
+    while (k < half) decreases (half - k) {
+        int64:s = raw to32(p[k + 1i64] + p[k]);
+        int64:t = raw to32(q[k + 1i64] - q[k]);
+        x[k] = raw to32(-t - s);
+        x[n - k - 1i64] = raw to32(t - s);
+        k = k + 1i64;
+    }
+    drop fit_mouth(x[0i64...n], a);
+    int64:i = 0i64;
+    while ((i < 16i64) && ((raw left_of_gain(a, n)) == 0i64)) decreases (16i64 - i) {
+        drop damp(x[0i64...n], 65536i64 - (2i64 << i));
+        k = 0i64;
+        while (k < n) decreases (n - k) { a[k] = raw to16(raw near(x[k], 5i64)); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Its weights have to fit into 16 bits
+func:fit_mouth = NIL(int64[]:x, int64[]:a) never fails {
+    int64:n = x.len;
+    int64:at = 0i64;
+    int64:round = 0i64;
+    bool:fits = false;
+    while ((round < 10i64) && !fits) decreases (10i64 - round) {
+        int64:most = 0i64;
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) { int64:v = raw size_of(x[k]); if (v > most) { most = v; at = k; } k = k + 1i64; }
+        most = raw near(most, 5i64);
+        fits = (most <= 32767i64);
+        if (!fits) {
+            most = raw lower64(most, 163838i64);
+            drop damp(x, 65470i64 - (((most - 32767i64) << 14i64) / (raw higher64((most * (at + 1i64)) >> 2i64, 1i64))));
+        }
+        round = round + 1i64;
+    }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        if (fits) { a[k] = raw to16(raw near(x[k], 5i64)); } else { a[k] = raw in16(raw near(x[k], 5i64)); x[k] = a[k] << 5i64; }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+// Each weight a little smaller than the one before
+func:damp = NIL(int64[]:x, int64:by) never fails {
+    int64:c = by;
+    int64:k = 0i64;
+    while (k < x.len) decreases (x.len - k) { x[k] = raw to32((c * x[k]) >> 16i64); c = c + (raw near(c * (by - 65536i64), 16i64)); k = k + 1i64; }
+    pass NIL;
+};
+func:damp_short = NIL(int64[]:x, int64:by) never fails {
+    int64:c = by;
+    int64:k = 0i64;
+    while (k < x.len) decreases (x.len - k) { x[k] = raw to16(raw near(c * x[k], 16i64)); c = c + (raw near(c * (by - 65536i64), 16i64)); k = k + 1i64; }
+    pass NIL;
+};
+// One over how much louder the filter makes something, with 30 fractional bits. 0 if it isn't stable, or makes it 10,000 times louder.
+func:left_of_gain = int64(fixed int64[]:a, int64:n) never fails {
+    int64[16]:x = [];
+    int64:sum = 0i64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { sum = sum + a[k]; x[k] = a[k] << 12i64; k = k + 1i64; }
+    if (sum >= 4096i64) { pass 0i64; }
+    int64:g = 1073741824i64;
+    k = n - 1i64;
+    while (k >= 0i64) decreases (k + 1i64) {
+        if ((x[k] > 16773022i64) || (x[k] < -16773022i64)) { pass 0i64; }
+        int64:rc = -(x[k] << 7i64);
+        int64:m = 1073741824i64 - ((rc * rc) >> 32i64);
+        g = ((g * m) >> 32i64) << 2i64;
+        if (g < 107374i64) { pass 0i64; }
+        if (k == 0i64) { break; }
+        int64:places = raw bits_of(m);
+        int64:up = raw over(m, places + 30i64);
+        int64:i = 0i64;
+        while (i < (k + 1i64) >> 1i64) decreases (k - i) {
+            int64:s = x[i];
+            int64:t = x[k - i - 1i64];
+            int64:u = raw near((raw in32(s - (raw to32(raw near(t * rc, 31i64))))) * up, places);
+            int64:v = raw near((raw in32(t - (raw to32(raw near(s * rc, 31i64))))) * up, places);
+            if ((u != (raw to32(u))) || (v != (raw to32(v)))) { pass 0i64; }
+            x[i] = u;
+            x[k - i - 1i64] = v;
+            i = i + 1i64;
+        }
+        k = k - 1i64;
+    }
+    pass g;
+};
+
+func:shape_of = SpeechShape(SpeechChannel->:c, Told:how) never fails {
+    SpeechShape:s = SpeechShape{ gains: [], lags: [], early: [], late: [], weights: [], scale: 0i64 };
+    int64:k = 0i64;
+    while (k < c.parts) decreases (c.parts - k) {
+        int64:v = c.gains[k];
+        if ((k == 0i64) && (how != Told.AfterAnother)) { c.last_gain = raw higher64(v, c.last_gain - 16i64); }
+        else {
+            v = v - 4i64;
+            int64:limit_v = 8i64 + c.last_gain;
+            c.last_gain = c.last_gain + (is (v > limit_v) : (2i64 * v) - limit_v : v);
+        }
+        c.last_gain = raw between64(c.last_gain, 0i64, 63i64);
+        s.gains[k] = raw power_of(raw lower64(((1907825i64 * c.last_gain) >> 16i64) + 2090i64, 3967i64));
+        k = k + 1i64;
+    }
+    int64[16]:f = [];
+    drop line_frequencies(c, f[0i64...16i64]);
+    drop mouth_of(f[0i64...16i64], c.order, s.late[0i64...16i64]);
+    if (c.fresh) { c.mix = 4i64; }
+    if (c.mix < 4i64) {
+        int64[16]:between = [];
+        k = 0i64;
+        while (k < c.order) decreases (c.order - k) { between[k] = c.last_lines[k] + ((c.mix * (f[k] - c.last_lines[k])) >> 2i64); k = k + 1i64; }
+        drop mouth_of(between[0i64...16i64], c.order, s.early[0i64...16i64]);
+    }
+    else { s.early = s.late; }
+    c.last_lines = f;
+    if (c.lost > 0i64) {
+        drop damp_short(s.early[0i64...(c.order)], 63570i64);
+        drop damp_short(s.late[0i64...(c.order)], 63570i64);
+    }
+    if (c.kind == VOICED) {
+        int64:kind = raw contour_kind(c);
+        k = 0i64;
+        while (k < c.parts) decreases (c.parts - k) {
+            s.lags[k] = raw between64((2i64 * c.rate) + c.lag + (LAGS[LAGS_AT[kind] + (k * CONTOURS_WIDE[kind]) + c.contour] => int64), 2i64 * c.rate, 18i64 * c.rate);
+            int64:at = 5i64 * ((8i64 * ((1i64 << c.book) - 1i64)) + c.weights[k]);
+            int64:i = 0i64;
+            while (i < 5i64) decreases (5i64 - i) { s.weights[(5i64 * k) + i] = (LTP_TAPS[at + i] => int64) << 7i64; i = i + 1i64; }
+            k = k + 1i64;
+        }
+        s.scale = LTP_SCALES_Q14[c.scale] => int64;
+    }
+    else { c.book = 0i64; }
+    pass s;
+};
+
+// --- Sound
+// What the filter of the mouth didn't expect: the first `a.len` answers are zeros
+func:unexpected = NIL(fixed int64[]:x, fixed int64[]:a, int64[]:out) never fails {
+    int64:n = a.len;
+    int64:i = 0i64;
+    while (i < out.len) decreases (out.len - i) {
+        int64:v = 0i64;
+        if (i >= n) { v = raw in16(raw near(raw to32((x[i] << 12i64) - (raw told_by(x[(i - n)...i], a))), 12i64)); }
+        out[i] = v;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:told_by = int64(fixed int64[]:before, fixed int64[]:a) never fails {
+    int64:n = a.len;
+    int64:sum = 0i64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { sum = sum + (before[n - 1i64 - k] * a[k]); k = k + 1i64; }
+    pass sum;
+};
+// The same where each product is cut to 32 bits by itself, as the voice and the mouth do
+func:expected = int64(fixed int64[]:before, fixed int64[]:a, int64:first) never fails {
+    int64:n = a.len;
+    int64:sum = first;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { sum = sum + ((before[n - 1i64 - k] * a[k]) >> 16i64); k = k + 1i64; }
+    pass (raw to32(sum));
+};
+func:shaped = NIL(int64[]:sound, fixed int64[]:a, int64:gain, int64[]:out) never fails {
+    // `sound` begins with 16 values of before, and has the excitation behind them
+    int64:n = a.len;
+    int64:i = 0i64;
+    while (i < out.len) decreases (out.len - i) {
+        int64:v = raw in32((raw expected(sound[(16i64 + i - n)...(16i64 + i)], a, n >> 1i64)) << 4i64);
+        v = raw in32(sound[16i64 + i] + v);
+        sound[16i64 + i] = v;
+        out[i] = raw in16(raw near(raw to32((v * gain) >> 16i64), 8i64));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:speak = NIL(SpeechChannel->:c, SpeechShape->:s, fixed int64[]:pulses, int64[]:out) never fails {
+    int64:offset = OFFSETS_Q10[(2i64 * (c.kind >> 1i64)) + c.offset_kind] => int64;
+    int64:seed = c.seed;
+    int64:i = 0i64;
+    while (i < c.frame) decreases (c.frame - i) {
+        seed = raw next_seed(seed);
+        int64:v = pulses[i] << 14i64;
+        if (v > 0i64) { v = v - 1280i64; } else if (v < 0i64) { v = v + 1280i64; }
+        v = v + (offset << 4i64);
+        c.pulses[i] = is (seed < 0i64) : -v : v;
+        seed = raw to32(seed + pulses[i]);
+        i = i + 1i64;
+    }
+    int64[640]:voice = [];                      // what the mouth got, 15 fractional bits
+    int64[320]:quiet = [];
+    int64[96]:sound = [];
+    drop copy_over(c.mouth[0i64...16i64], sound[0i64...16i64]);
+    int64:end_of_voice = c.memory;
+    int64:k = 0i64;
+    while (k < c.parts) decreases (c.parts - k) {
+        int64[16]:a = is (k < 2i64) : s.early : s.late;
+        int64[5]:w = [];
+        drop copy_over(s.weights[(5i64 * k)...(5i64 * (k + 1i64))], w[0i64...5i64]);
+        int64:gain = s.gains[k];
+        int64:under = raw over(gain, 47i64);
+        int64:change = 65536i64;
+        if (gain != c.loudness) {
+            change = raw ratio(c.loudness, gain, 16i64);
+            i = 0i64;
+            while (i < 16i64) decreases (16i64 - i) { sound[i] = raw to32((change * sound[i]) >> 16i64); i = i + 1i64; }
+        }
+        c.loudness = gain;
+        int64:kind = c.kind;
+        // After a loss the voice may go on for a while where noise should be: better let it die away
+        if ((c.lost > 0i64) && (c.last_kind == VOICED) && (c.kind != VOICED) && (k < 2i64)) { w = [0i64, 0i64, 4096i64, 0i64, 0i64]; kind = VOICED; s.lags[k] = c.last_lag; }
+        int64:lag = s.lags[k];
+        int64:first = 16i64;
+        drop copy_over(c.pulses[(k * c.part)...((k + 1i64) * c.part)], sound[16i64...96i64]);
+        if (kind == VOICED) {
+            if ((k == 0i64) || ((k == 2i64) && (c.mix < 4i64))) {
+                int64:start = c.memory - lag - c.order - 2i64;
+                if (start > 0i64) {
+                    if (k == 2i64) { drop copy_over(out[0i64...(2i64 * c.part)], c.heard[(c.memory)...(c.memory + (2i64 * c.part))]); }
+                    drop unexpected(c.heard[(start + (k * c.part))...((k * c.part) + c.memory)], a[0i64...(c.order)], quiet[start...(c.memory)]);
+                    if (k == 0i64) { under = raw to32((raw part16(under, s.scale)) << 2i64); }
+                    i = 0i64;
+                    while (i < lag + 2i64) decreases (lag + 2i64 - i) { voice[end_of_voice - i - 1i64] = (under * quiet[c.memory - i - 1i64]) >> 16i64; i = i + 1i64; }
+                }
+            }
+            else if (change != 65536i64) {
+                i = 0i64;
+                while (i < lag + 2i64) decreases (lag + 2i64 - i) { voice[end_of_voice - i - 1i64] = raw to32((change * voice[end_of_voice - i - 1i64]) >> 16i64); i = i + 1i64; }
+            }
+            i = 0i64;
+            while (i < c.part) decreases (c.part - i) {
+                int64:at = end_of_voice - lag + 2i64;
+                int64:v = raw to32(sound[16i64 + i] + ((raw expected(voice[(at - 4i64)...(at + 1i64)], w[0i64...5i64], 2i64)) << 1i64));
+                sound[16i64 + i] = v;
+                voice[end_of_voice] = raw to32(v << 1i64);
+                end_of_voice = end_of_voice + 1i64;
+                i = i + 1i64;
+            }
+        }
+        drop shaped(sound[0i64...96i64], a[0i64...(c.order)], gain >> 6i64, out[(k * c.part)...((k + 1i64) * c.part)]);
+        drop move_down(sound[0i64...(16i64 + c.part)], c.part);
+        k = k + 1i64;
+    }
+    drop copy_over(sound[0i64...16i64], c.mouth[0i64...16i64]);
+    pass NIL;
+};
+
+// --- When a packet is lost
+func:remember = NIL(SpeechChannel->:c, SpeechShape->:s) never fails {
+    if (c.rate != c.plc_rate) { drop forget_loss(c); }
+    c.last_kind = c.kind;
+    c.plc_weights = [];
+    if (c.kind == VOICED) {
+        // The strongest repetition of the last period
+        int64:best = 0i64;
+        int64:j = 0i64;
+        while ((j < c.parts) && (j * c.part < s.lags[c.parts - 1i64])) decreases (c.parts - j) {
+            int64:p = c.parts - 1i64 - j;
+            int64:sum = s.weights[5i64 * p] + s.weights[(5i64 * p) + 1i64] + s.weights[(5i64 * p) + 2i64] + s.weights[(5i64 * p) + 3i64] + s.weights[(5i64 * p) + 4i64];
+            if (sum > best) { best = sum; c.plc_lag = s.lags[p] << 8i64; }
+            j = j + 1i64;
+        }
+        // Between 0.7 and 0.95
+        if (best < 11469i64) { best = (best * (raw to16(11744256i64 / (raw higher64(best, 1i64))))) >> 10i64; }
+        else if (best > 15565i64) { best = (best * (255016960i64 / best)) >> 14i64; }
+        c.plc_weights[2i64] = best;
+    }
+    else { c.plc_lag = (18i64 * c.rate) << 8i64; }
+    drop copy_over(s.late[0i64...(c.order)], c.plc_mouth[0i64...(c.order)]);
+    c.plc_scale = s.scale;
+    c.plc_loudness[0i64] = s.gains[c.parts - 2i64];
+    c.plc_loudness[1i64] = s.gains[c.parts - 1i64];
+    c.plc_part = c.part;
+    c.plc_parts = c.parts;
+    pass NIL;
+};
+func:forget_loss = NIL(SpeechChannel->:c) never fails {
+    c.plc_lag = c.frame << 7i64;
+    c.plc_loudness = [65536i64, 65536i64];
+    c.plc_part = 20i64;
+    c.plc_parts = 2i64;
+    c.plc_rate = c.rate;
+    pass NIL;
+};
+func:energy_of_part = Energy(SpeechChannel->:c, int64:k) never fails {
+    int64[80]:x = [];
+    int64:from = (k + c.parts - 2i64) * c.part;
+    int64:g = c.plc_loudness[k] >> 6i64;
+    int64:i = 0i64;
+    while (i < c.part) decreases (c.part - i) { x[i] = raw in16((raw to32((c.pulses[from + i] * g) >> 16i64)) >> 8i64); i = i + 1i64; }
+    pass (raw energy_of(x[0i64...(c.part)]));
+};
+// The voice goes on, and becomes noise
+func:go_on = NIL(SpeechChannel->:c, SpeechShape->:s, int64[]:out) never fails {
+    if (c.rate != c.plc_rate) { drop forget_loss(c); }
+    if (c.fresh) { c.plc_mouth = []; }
+    Energy:one = raw energy_of_part(c, 0i64);
+    Energy:two = raw energy_of_part(c, 1i64);
+    int64:from = raw higher64(0i64, ((c.plc_parts - (is ((one.v >> two.down) < (two.v >> one.down)) : 1i64 : 0i64)) * c.plc_part) - 128i64);
+    int64:noise = c.plc_noise;
+    int64:hold = is (c.lost == 0i64) : 32440i64 : 31130i64;
+    int64:fade = is (c.last_kind == VOICED) : (is (c.lost == 0i64) : 31130i64 : 26214i64) : (is (c.lost == 0i64) : 32440i64 : 29491i64);
+    drop damp_short(c.plc_mouth[0i64...(c.order)], 64881i64);
+    if (c.lost == 0i64) {
+        noise = 16384i64;
+        if (c.last_kind == VOICED) {
+            noise = noise - (c.plc_weights[0i64] + c.plc_weights[1i64] + c.plc_weights[2i64] + c.plc_weights[3i64] + c.plc_weights[4i64]);
+            noise = raw to16(((raw higher64(3277i64, raw to16(noise))) * c.plc_scale) >> 14i64);
+        }
+        else {
+            int64:g = raw left_of_gain(c.plc_mouth[0i64...16i64], c.order);
+            g = (raw higher64(4194304i64, raw lower64(134217728i64, g))) << 3i64;
+            fade = (raw part16(g, fade)) >> 14i64;
+        }
+    }
+    int64:seed = c.plc_seed;
+    int64:lag = raw near(c.plc_lag, 8i64);
+    int64[640]:voice = [];
+    int64[320]:quiet = [];
+    int64:start = c.memory - lag - c.order - 2i64;
+    if (start > 0i64) {
+        drop unexpected(c.heard[start...(c.memory)], c.plc_mouth[0i64...(c.order)], quiet[start...(c.memory)]);
+        int64:under = raw lower64(raw over(c.plc_loudness[1i64], 46i64), 1073741823i64);
+        int64:i = start + c.order;
+        while (i < c.memory) decreases (c.memory - i) { voice[i] = (under * quiet[i]) >> 16i64; i = i + 1i64; }
+    }
+    int64:end_of_voice = c.memory;
+    int64:k = 0i64;
+    while (k < c.parts) decreases (c.parts - k) {
+        int64:i = 0i64;
+        while (i < c.part) decreases (c.part - i) {
+            int64:at = end_of_voice - lag + 2i64;
+            int64:v = raw expected(voice[(at - 4i64)...(at + 1i64)], c.plc_weights[0i64...5i64], 2i64);
+            seed = raw next_seed(seed);
+            v = raw to32(v + ((c.pulses[from + ((seed >> 25i64) & 127i64)] * noise) >> 16i64));
+            voice[end_of_voice] = raw to32(v << 2i64);
+            end_of_voice = end_of_voice + 1i64;
+            i = i + 1i64;
+        }
+        i = 0i64;
+        while (i < 5i64) decreases (5i64 - i) { c.plc_weights[i] = (hold * c.plc_weights[i]) >> 15i64; i = i + 1i64; }
+        noise = (noise * (raw to16(fade))) >> 15i64;
+        c.plc_lag = raw lower64(c.plc_lag + ((c.plc_lag * 655i64) >> 16i64), (18i64 * c.rate) << 8i64);
+        lag = raw near(c.plc_lag, 8i64);
+        k = k + 1i64;
+    }
+    int64:first = c.memory - 16i64;
+    drop copy_over(c.mouth[0i64...16i64], voice[first...(c.memory)]);
+    drop shaped(voice[first...(c.memory + c.frame)], c.plc_mouth[0i64...(c.order)], c.plc_loudness[1i64] >> 6i64, out);
+    drop copy_over(voice[(first + c.frame)...(c.memory + c.frame)], c.mouth[0i64...16i64]);
+    c.plc_seed = seed;
+    c.plc_noise = noise;
+    s.lags = [lag, lag, lag, lag];
+    pass NIL;
+};
+// The noise of the room, that was heard between the words, comes back slowly while packets are lost
+func:room_noise = NIL(SpeechChannel->:c, SpeechShape->:s, int64[]:out) never fails {
+    int64:i = 0i64;
+    if (c.rate != c.cng_rate) {
+        int64:step = 32767i64 / (c.order + 1i64);
+        while (i < c.order) decreases (c.order - i) { c.cng_lines[i] = step * (i + 1i64); i = i + 1i64; }
+        c.cng_loudness = 0i64;
+        c.cng_seed = 3176576i64;
+        c.cng_rate = c.rate;
+    }
+    if ((c.lost == 0i64) && (c.last_kind == QUIET)) {
+        i = 0i64;
+        while (i < c.order) decreases (c.order - i) { c.cng_lines[i] = c.cng_lines[i] + (((c.last_lines[i] - c.cng_lines[i]) * 16348i64) >> 16i64); i = i + 1i64; }
+        int64:loudest = 0i64;
+        int64:at = 0i64;
+        i = 0i64;
+        while (i < c.parts) decreases (c.parts - i) { if (s.gains[i] > loudest) { loudest = s.gains[i]; at = i; } i = i + 1i64; }
+        i = (c.parts * c.part) - 1i64;
+        while (i >= c.part) decreases i { c.cng_pulses[i] = c.cng_pulses[i - c.part]; i = i - 1i64; }
+        drop copy_over(c.pulses[(at * c.part)...((at + 1i64) * c.part)], c.cng_pulses[0i64...(c.part)]);
+        i = 0i64;
+        while (i < c.parts) decreases (c.parts - i) {
+            c.cng_loudness = raw to32(c.cng_loudness + (((s.gains[i] - c.cng_loudness) * 4634i64) >> 16i64));
+            if ((raw to32((c.cng_loudness * 46396i64) >> 16i64)) > s.gains[i]) { c.cng_loudness = s.gains[i]; }
+            i = i + 1i64;
+        }
+    }
+    // With a filter of 10 the newest 6 should be cleared, too. libopus doesn't, and who wants to hear the same has to do the same
+    if (c.lost == 0i64) { drop put_zeros(c.cng_mouth[0i64...(c.order)]); pass NIL; }
+    int64:g = raw to32((c.plc_noise * c.plc_loudness[1i64]) >> 16i64);
+    if ((g >= 2097152i64) || (c.cng_loudness > 8388608i64)) {
+        g = (g >> 16i64) * (g >> 16i64);
+        g = raw to32(((c.cng_loudness >> 16i64) * (c.cng_loudness >> 16i64)) - (g << 5i64));
+        g = raw to32((raw rough_root(g)) << 16i64);
+    }
+    else {
+        g = raw to32((g * g) >> 16i64);
+        g = raw to32((raw to32((c.cng_loudness * c.cng_loudness) >> 16i64)) - (g << 5i64));
+        g = raw to32((raw rough_root(g)) << 8i64);
+    }
+    int64[336]:sound = [];
+    int64[320]:made = [];
+    int64[16]:a = [];
+    drop copy_over(c.cng_mouth[0i64...16i64], sound[0i64...16i64]);
+    int64:mask = 255i64;
+    while (mask > c.frame) decreases mask { mask = mask >> 1i64; }
+    i = 0i64;
+    while (i < c.frame) decreases (c.frame - i) {
+        c.cng_seed = raw next_seed(c.cng_seed);
+        sound[16i64 + i] = c.cng_pulses[(c.cng_seed >> 24i64) & mask];
+        i = i + 1i64;
+    }
+    drop mouth_of(c.cng_lines[0i64...16i64], c.order, a[0i64...16i64]);
+    drop shaped(sound[0i64...(16i64 + c.frame)], a[0i64...(c.order)], g >> 6i64, made[0i64...(c.frame)]);
+    i = 0i64;
+    while (i < c.frame) decreases (c.frame - i) { out[i] = raw in16(out[i] + made[i]); i = i + 1i64; }
+    drop copy_over(sound[(c.frame)...(c.frame + 16i64)], c.cng_mouth[0i64...16i64]);
+    pass NIL;
+};
+// The first frame after a loss begins as softly as the last one was
+func:join_again = NIL(SpeechChannel->:c, int64[]:x) never fails {
+    if (c.lost > 0i64) {
+        Energy:e = raw energy_of(x);
+        c.plc_energy = e.v;
+        c.plc_down = e.down;
+        c.plc_lost = true;
+        pass NIL;
+    }
+    if (!c.plc_lost) { pass NIL; }
+    c.plc_lost = false;
+    Energy:e = raw energy_of(x);
+    if (e.down > c.plc_down) { c.plc_energy = c.plc_energy >> (e.down - c.plc_down); }
+    else if (e.down < c.plc_down) { e.v = e.v >> (c.plc_down - e.down); }
+    if (e.v <= c.plc_energy) { pass NIL; }
+    int64:up = 31i64 - (raw bits_of(c.plc_energy));
+    int64:was = c.plc_energy << up;
+    int64:now = e.v >> (raw higher64(24i64 - up, 0i64));
+    int64:g = (raw rough_root(was / (raw higher64(now, 1i64)))) << 4i64;
+    int64:step = ((65536i64 - g) / x.len) << 2i64;
+    int64:i = 0i64;
+    bool:softer = true;                         // the first sample in any case: the root isn't exact, and may be above 1
+    while ((i < x.len) && softer) decreases (x.len - i) { x[i] = raw to16((g * x[i]) >> 16i64); g = g + step; softer = (g <= 65536i64); i = i + 1i64; }
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub enum:Heard = { All; Nothing; TheCopy; };        // a packet; no packet; the spare copy that the next packet has of this one
+func:decode_speech = NIL(SpeechChannel->:c, fixed uint8[]:b, RangeReader->:r, Heard:heard, Told:how, int64[]:out) never fails {
+    SpeechShape:s = SpeechShape{ gains: [], lags: [], early: [], late: [], weights: [], scale: 0i64 };
+    bool:there = ((heard == Heard.All) || ((heard == Heard.TheCopy) && (((c.spare >> c.done) & 1i64) == 1i64)));
+    if (there) {
+        int64[320]:pulses = [];
+        drop read_settings(c, b, r, (heard == Heard.TheCopy) || (raw is_active(c, c.done)), how);
+        drop read_pulses(c, b, r, pulses[0i64...320i64]);
+        s = raw shape_of(c, how);
+        drop speak(c, @s, pulses[0i64...320i64], out);
+    }
+    else { drop go_on(c, @s, out); }
+    drop move_down(c.heard[0i64...(c.memory)], c.frame);
+    drop copy_over(out, c.heard[(c.memory - c.frame)...(c.memory)]);
+    if (there) { drop remember(c, @s); c.lost = 0i64; c.fresh = false; } else { c.lost = c.lost + 1i64; }
+    drop room_noise(c, @s, out);
+    drop join_again(c, out);
+    c.last_lag = s.lags[c.parts - 1i64];
+    pass NIL;
+};
+func:is_active = bool(SpeechChannel->:c, int64:k) never fails { pass (is (k == 0i64) : c.active0 : (is (k == 1i64) : c.active1 : c.active2)); };
+
+// --- Both channels
+pub struct:SpeechDecoder = {
+    SpeechChannel:one; SpeechChannel:two;
+    int64:channels;                             // of the last packet; 0 before the first
+    bool:only_middle;
+    int64[2]:turn;                              // how much of the middle is in the side: low and high frequencies
+    int64[2]:middle; int64[2]:side;             // the last two samples
+};
+pub func:speech_decoder = SpeechDecoder() never fails {
+    pass SpeechDecoder{ one: raw speech_channel(), two: raw speech_channel(), channels: 0i64, only_middle: false, turn: [], middle: [], side: [] };
+};
+func:read_turn = NIL(fixed uint8[]:b, RangeReader->:r, int64[]:turn) never fails {
+    int64:n = raw symbol(b, r, STEREO_BOTH[0i64...25i64]);
+    int64[2]:high = [n / 5i64, n % 5i64];
+    int64[2]:low = [];
+    int64[2]:fine = [];
+    int64:k = 0i64;
+    while (k < 2i64) decreases (2i64 - k) { low[k] = raw symbol(b, r, UNIFORM_3[0i64...3i64]); fine[k] = raw symbol(b, r, UNIFORM_5[0i64...5i64]); k = k + 1i64; }
+    k = 0i64;
+    while (k < 2i64) decreases (2i64 - k) {
+        int64:at = low[k] + (3i64 * high[k]);
+        int64:v = STEREO_STEPS_Q13[at] => int64;
+        int64:step = (((STEREO_STEPS_Q13[at + 1i64] => int64) - v) * 6554i64) >> 16i64;
+        turn[k] = v + (step * ((2i64 * fine[k]) + 1i64));
+        k = k + 1i64;
+    }
+    turn[0i64] = turn[0i64] - turn[1i64];
+    pass NIL;
+};
+// Left and right from the middle and the side. Both have two samples of before in front.
+func:left_and_right = NIL(SpeechDecoder->:d, int64[]:x, int64[]:y, fixed int64[]:turn, int64:rate, int64:n) never fails {
+    x[0i64] = d.middle[0i64]; x[1i64] = d.middle[1i64];
+    y[0i64] = d.side[0i64]; y[1i64] = d.side[1i64];
+    d.middle[0i64] = x[n]; d.middle[1i64] = x[n + 1i64];
+    d.side[0i64] = y[n]; d.side[1i64] = y[n + 1i64];
+    int64:ramp = 8i64 * rate;
+    int64:p = d.turn[0i64];
+    int64:q = d.turn[1i64];
+    int64:over_ramp = 65536i64 / ramp;
+    int64:p_step = raw near((raw to16(turn[0i64] - p)) * over_ramp, 16i64);
+    int64:q_step = raw near((raw to16(turn[1i64] - q)) * over_ramp, 16i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (i < ramp) { p = p + p_step; q = q + q_step; } else { p = turn[0i64]; q = turn[1i64]; }
+        int64:v = (x[i] + x[i + 2i64] + (2i64 * x[i + 1i64])) << 9i64;
+        v = (y[i + 1i64] << 8i64) + ((v * p) >> 16i64) + (((x[i + 1i64] << 11i64) * q) >> 16i64);
+        y[i + 1i64] = raw in16(raw near(v, 8i64));
+        i = i + 1i64;
+    }
+    d.turn[0i64] = turn[0i64];
+    d.turn[1i64] = turn[1i64];
+    i = 1i64;
+    while (i <= n) decreases (n + 1i64 - i) {
+        int64:a = x[i];
+        int64:s = y[i];
+        x[i] = raw in16(a + s);
+        y[i] = raw in16(a - s);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:begin_packet = NIL(SpeechChannel->:c, int64:ms, int64:rate) never fails {
+    c.packet_frames = is (ms == 60i64) : 3i64 : (is (ms == 40i64) : 2i64 : 1i64);
+    c.parts = is (ms <= 10i64) : 2i64 : 4i64;
+    drop set_rate(c, rate);
+    pass NIL;
+};
+func:read_flags = NIL(SpeechChannel->:c, fixed uint8[]:b, RangeReader->:r) never fails {
+    c.active0 = raw rare_bit(b, r, 1i64);
+    if (c.packet_frames > 1i64) { c.active1 = raw rare_bit(b, r, 1i64); }
+    if (c.packet_frames > 2i64) { c.active2 = raw rare_bit(b, r, 1i64); }
+    c.spare = is (raw rare_bit(b, r, 1i64)) : 1i64 : 0i64;
+    pass NIL;
+};
+func:read_spare = NIL(SpeechChannel->:c, fixed uint8[]:b, RangeReader->:r) never fails {
+    if (c.spare == 0i64) { pass NIL; }
+    if (c.packet_frames == 2i64) { c.spare = (raw symbol(b, r, SPARE_FLAGS_2[0i64...3i64])) + 1i64; }
+    if (c.packet_frames == 3i64) { c.spare = (raw symbol(b, r, SPARE_FLAGS_3[0i64...7i64])) + 1i64; }
+    pass NIL;
+};
+func:skip_spare = NIL(SpeechChannel->:c, fixed uint8[]:b, RangeReader->:r, int64:i) never fails {
+    int64[320]:pulses = [];
+    drop read_settings(c, b, r, true, is ((i > 0i64) && (((c.spare >> (i - 1i64)) & 1i64) == 1i64)) : Told.AfterAnother : Told.ByItself);
+    drop read_pulses(c, b, r, pulses[0i64...320i64]);
+    pass NIL;
+};
+// The next 10 or 20 ms of a packet that has `ms` of `channels` at `rate` kHz. Puts them into `out`, two channels for each moment at 48 kHz, 16 bits, and answers how many moments they are.
+pub func:next_speech = int64(SpeechDecoder->:d, fixed uint8[]:b, RangeReader->:r, Heard:heard, bool:new_packet, int64:channels, int64:rate, int64:ms, int64[]:out) never fails {
+    if (new_packet) { d.one.done = 0i64; if (channels == 2i64) { d.two.done = 0i64; } }
+    if (channels > d.channels) { d.two = raw speech_channel(); }
+    bool:becomes_mono = ((channels == 1i64) && (d.channels == 2i64) && (rate == d.one.rate));
+    if (d.one.done == 0i64) { drop begin_packet(@d.one, ms, rate); if (channels == 2i64) { drop begin_packet(@d.two, ms, rate); } }
+    if ((channels == 2i64) && (d.channels == 1i64)) { d.turn = []; d.side = []; d.two.up = d.one.up; }
+    d.channels = channels;
+    int64[2]:turn = [];
+    bool:only_middle = false;
+    int64:at = d.one.done;
+    if ((heard != Heard.Nothing) && (at == 0i64)) {
+        drop read_flags(@d.one, b, r);
+        if (channels == 2i64) { drop read_flags(@d.two, b, r); }
+        drop read_spare(@d.one, b, r);
+        if (channels == 2i64) { drop read_spare(@d.two, b, r); }
+        if (heard == Heard.All) {
+            // The spare copies are of no use when nothing was lost
+            int64:i = 0i64;
+            while (i < d.one.packet_frames) decreases (d.one.packet_frames - i) {
+                bool:second = ((channels == 2i64) && (((d.two.spare >> i) & 1i64) == 1i64));
+                if (((d.one.spare >> i) & 1i64) == 1i64) {
+                    if (channels == 2i64) { drop read_turn(b, r, turn[0i64...2i64]); if (!second) { only_middle = ((raw symbol(b, r, ONLY_MIDDLE[0i64...2i64])) == 1i64); } }
+                    drop skip_spare(@d.one, b, r, i);
+                }
+                if (second) { drop skip_spare(@d.two, b, r, i); }
+                i = i + 1i64;
+            }
+        }
+    }
+    if (channels == 2i64) {
+        if ((heard == Heard.All) || ((heard == Heard.TheCopy) && (((d.one.spare >> at) & 1i64) == 1i64))) {
+            drop read_turn(b, r, turn[0i64...2i64]);
+            bool:side_too = is (heard == Heard.All) : (raw is_active(@d.two, at)) : (((d.two.spare >> at) & 1i64) == 1i64);
+            only_middle = false;
+            if (!side_too) { only_middle = ((raw symbol(b, r, ONLY_MIDDLE[0i64...2i64])) == 1i64); }
+        }
+        else { turn = d.turn; }
+        if (!only_middle && d.only_middle) { drop forget(@d.two); }
+    }
+    int64:n = d.one.frame;
+    int64[322]:x = [];
+    int64[322]:y = [];
+    bool:side = is (heard == Heard.All) : !only_middle : (!d.only_middle || ((channels == 2i64) && (heard == Heard.TheCopy) && (((d.two.spare >> d.two.done) & 1i64) == 1i64)));
+    Told:how = Told.AfterAnother;
+    if (at == 0i64) { how = Told.ByItself; }
+    else if (heard == Heard.TheCopy) { how = is (((d.one.spare >> (at - 1i64)) & 1i64) == 1i64) : Told.AfterAnother : Told.ByItself; }
+    drop decode_speech(@d.one, b, r, heard, how, x[2i64...(2i64 + n)]);
+    d.one.done = at + 1i64;
+    if (channels == 2i64) {
+        if (side) {
+            how = Told.AfterAnother;
+            if (at == 0i64) { how = Told.ByItself; }
+            else if (heard == Heard.TheCopy) { how = is (((d.two.spare >> (at - 1i64)) & 1i64) == 1i64) : Told.AfterAnother : Told.ByItself; }
+            else if (d.only_middle) { how = Told.WithoutScale; }
+            drop decode_speech(@d.two, b, r, heard, how, y[2i64...(2i64 + n)]);
+        }
+        d.two.done = d.two.done + 1i64;
+        drop left_and_right(d, x[0i64...322i64], y[0i64...322i64], turn[0i64...2i64], rate, n);
+    }
+    else {
+        x[0i64] = d.middle[0i64]; x[1i64] = d.middle[1i64];
+        d.middle[0i64] = x[n]; d.middle[1i64] = x[n + 1i64];
+    }
+    int64[960]:high = [];
+    int64:made = raw to_48(@d.one.up, x[1i64...(1i64 + n)], high[0i64...960i64]);
+    int64:i = 0i64;
+    while (i < made) decreases (made - i) { out[2i64 * i] = high[i]; out[(2i64 * i) + 1i64] = high[i]; i = i + 1i64; }
+    if ((channels == 2i64) || becomes_mono) {
+        // A side that ends does so without a step
+        made = raw to_48(@d.two.up, is (channels == 2i64) : y[1i64...(1i64 + n)] : x[1i64...(1i64 + n)], high[0i64...960i64]);
+        i = 0i64;
+        while (i < made) decreases (made - i) { out[(2i64 * i) + 1i64] = high[i]; i = i + 1i64; }
+    }
+    if (heard == Heard.Nothing) { d.one.last_gain = 10i64; if (channels == 2i64) { d.two.last_gain = 10i64; } } else { d.only_middle = only_middle; }
+    pass made;
+};

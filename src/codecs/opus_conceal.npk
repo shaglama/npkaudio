@@ -1,0 +1,240 @@
+mod:opus_conceal;
+
+// When a frame of music is lost: what was heard last is taken apart into a filter and what goes in; the last period of that is repeated, more softly each time, and sent through the filter again. Sound has 16 fractional bits,
+// where 32768 is full scale. RFC 6716 leaves this to the decoder; it is done as in libopus, whose sound is the measure for this one.
+//
+// Follows libopus, Copyright 2001-2023 Xiph.Org and others; the conditions are in docs/OPUS-LICENSE.txt.
+use "../contracts/audio_types.npk".*;
+use "./opus_range.npk".*;
+use "./opus_bands.npk".{whole_root};
+
+fixed int64:LOUDEST = 137438953472i64;
+fixed int64:SHORTEST = 100i64;
+fixed int64:LONGEST = 720i64;
+fixed int64:KEPT = 2048i64;
+fixed int64:PAST = 1024i64;
+fixed int64:LAP = 120i64;
+
+func:size_of = int64(int64:v) pure never fails { pass (is (v < 0i64) : -v : v); };
+func:wide_bits = int64(int64:v) pure never fails { pass (is (v >= 4294967296i64) : 32i64 + (raw bits_of(raw lower64(v >> 32i64, 4294967295i64))) : raw bits_of(raw higher64(v, 0i64))); };
+func:largest_of = int64(fixed int64[]:x) never fails { int64:m = 0i64; int64:i = 0i64; while (i < x.len) decreases (x.len - i) { m = raw higher64(m, raw size_of(x[i])); i = i + 1i64; } pass m; };
+func:along = int64(fixed int64[]:x, fixed int64[]:y) never fails {
+    int64:n = raw lower64(x.len, y.len);
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { sum = sum + (x[i] * y[i]); i = i + 1i64; }
+    pass sum;
+};
+// The filter that tells a sample best from those before it, by how the sound is like itself some samples later. Weights have 28 fractional bits. `alike` has one number more than there are weights, all below 2^56
+func:best_taps = NIL(int64[]:alike, int64[]:taps) never fails {
+    int64:n = taps.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { taps[i] = 0i64; i = i + 1i64; }
+    // A little noise, and less trust in what is far away
+    alike[0i64] = alike[0i64] + (alike[0i64] / 10000i64);
+    i = 1i64;
+    while (i <= n) decreases (n + 1i64 - i) { alike[i] = alike[i] - ((alike[i] / 15625i64) * i * i); i = i + 1i64; }
+    int64:wrong = alike[0i64];
+    if (wrong <= 0i64) { pass NIL; }
+    int64:enough = wrong / 1000i64;
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int128:sum = (alike[i + 1i64] => int128) << 28i128;
+        int64:j = 0i64;
+        while (j < i) decreases (i - j) { sum = sum +% ((taps[j] => int128) *% (alike[i - j] => int128)); j = j + 1i64; }
+        int64:v = raw between64(-((sum / (wrong => int128)) =>! int64), -268435456i64, 268435456i64);
+        taps[i] = v;
+        j = 0i64;
+        while (j < (i + 1i64) >> 1i64) decreases (i - j) {
+            int64:p = taps[j];
+            int64:q = taps[i - 1i64 - j];
+            taps[j] = p + ((v * q) >> 28i64);
+            taps[i - 1i64 - j] = q + ((v * p) >> 28i64);
+            j = j + 1i64;
+        }
+        wrong = wrong - ((((v * v) >> 28i64) * (wrong >> 28i64)) + ((((v * v) >> 28i64) * (wrong & 268435455i64)) >> 28i64));
+        if (wrong <= enough) { break; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- How long a period is
+struct:Best = { int64:one; int64:two; };
+// Which two places `y` is most like `x` at, by products with it and by its own energy
+func:best_places = Best(fixed int64[]:products, fixed int64[]:y, int64:n) never fails {
+    int64:most = raw largest_of(products);
+    int64:down = raw higher64((raw wide_bits(most)) - 15i64, 0i64);
+    int64:energy = 1i64 + (raw along(y[0i64...n], y[0i64...n]));
+    int64:energy_down = raw higher64((raw wide_bits(raw along(y, y))) - 31i64, 0i64);
+    int64[2]:score = [-1i64, -1i64];
+    int64[2]:energies = [0i64, 0i64];
+    Best:b = Best{ one: 0i64, two: 1i64 };
+    int64:i = 0i64;
+    while (i < products.len) decreases (products.len - i) {
+        if (products[i] > 0i64) {
+            int64:v = products[i] >> down;
+            int64:s = v * v;
+            int64:e = energy >> energy_down;
+            if (s * energies[1i64] > score[1i64] * e) {
+                if (s * energies[0i64] > score[0i64] * e) { score[1i64] = score[0i64]; energies[1i64] = energies[0i64]; b.two = b.one; score[0i64] = s; energies[0i64] = e; b.one = i; }
+                else { score[1i64] = s; energies[1i64] = e; b.two = i; }
+            }
+        }
+        energy = raw higher64(1i64, energy + (y[i + n] * y[i + n]) - (y[i] * y[i]));
+        i = i + 1i64;
+    }
+    pass b;
+};
+// Between 100 and 720 samples. Both have 2,048 values.
+pub func:find_period = int64(fixed int64[]:left, fixed int64[]:right) never fails {
+    int64[1024]:x = [];
+    int64:down = raw higher64((raw wide_bits((raw largest_of(left)) | (raw largest_of(right)))) - 13i64, 0i64);
+    int64:i = 0i64;
+    while (i < 1024i64) decreases (1024i64 - i) {
+        int64:k = 2i64 * i;
+        int64:v = (2i64 * (left[k] + right[k])) + left[k + 1i64] + right[k + 1i64];
+        if (i > 0i64) { v = v + left[k - 1i64] + right[k - 1i64]; }
+        x[i] = v >> (down + 1i64);
+        i = i + 1i64;
+    }
+    // Without its colour: a filter that makes all frequencies as loud
+    int64[5]:alike = [];
+    int64[4]:taps = [];
+    i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) { alike[i] = raw along(x[i...1024i64], x[0i64...(1024i64 - i)]); i = i + 1i64; }
+    drop best_taps(alike[0i64...5i64], taps[0i64...4i64]);
+    int64:by = 241591910i64;
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { taps[i] = (taps[i] * by) >> 28i64; by = (by * 241591910i64) >> 28i64; i = i + 1i64; }
+    int64:p1 = taps[0i64] + 214748365i64;
+    int64:p2 = taps[1i64] + ((taps[0i64] * 214748365i64) >> 28i64);
+    int64:p3 = taps[2i64] + ((taps[1i64] * 214748365i64) >> 28i64);
+    int64:p4 = taps[3i64] + ((taps[2i64] * 214748365i64) >> 28i64);
+    int64:p5 = (taps[3i64] * 214748365i64) >> 28i64;
+    int64:a = 0i64;
+    int64:b = 0i64;
+    int64:c = 0i64;
+    int64:d = 0i64;
+    int64:e = 0i64;
+    i = 0i64;
+    while (i < 1024i64) decreases (1024i64 - i) {
+        int64:v = x[i] + (((p1 * a) + (p2 * b) + (p3 * c) + (p4 * d) + (p5 * e)) >> 28i64);
+        e = d;
+        d = c;
+        c = b;
+        b = a;
+        a = x[i];
+        x[i] = v;
+        i = i + 1i64;
+    }
+    // Every second value first, and then around the two best places
+    int64[332]:x4 = [];
+    int64[487]:y4 = [];
+    i = 0i64;
+    while (i < 487i64) decreases (487i64 - i) { if (i < 332i64) { x4[i] = x[360i64 + (2i64 * i)]; } y4[i] = x[2i64 * i]; i = i + 1i64; }
+    int64[155]:rough = [];
+    i = 0i64;
+    while (i < 155i64) decreases (155i64 - i) { rough[i] = raw along(x4[0i64...332i64], y4[i...(i + 332i64)]); i = i + 1i64; }
+    Best:q = raw best_places(rough[0i64...155i64], y4[0i64...487i64], 332i64);
+    int64[310]:fine = [];
+    i = 0i64;
+    while (i < 310i64) decreases (310i64 - i) {
+        if (((raw size_of(i - (2i64 * q.one))) <= 2i64) || ((raw size_of(i - (2i64 * q.two))) <= 2i64)) { fine[i] = raw along(x[360i64...1024i64], x[i...(i + 664i64)]); }
+        i = i + 1i64;
+    }
+    q = raw best_places(fine[0i64...310i64], x[0i64...974i64], 664i64);
+    int64:offset = 0i64;
+    if ((q.one > 0i64) && (q.one < 309i64)) {
+        int64:u = fine[q.one - 1i64] >> 4i64;
+        int64:v = fine[q.one] >> 4i64;
+        int64:w = fine[q.one + 1i64] >> 4i64;
+        if (10i64 * (w - u) > 7i64 * (v - u)) { offset = 1i64; } else if (10i64 * (u - w) > 7i64 * (v - w)) { offset = -1i64; }
+    }
+    pass (raw between64(LONGEST - ((2i64 * q.one) - offset), SHORTEST, LONGEST));
+};
+
+// --- The filter of the last 1,024 of 2,048 values
+pub func:find_taps = NIL(fixed int64[]:x, fixed int64[]:window, int64[]:taps) never fails {
+    int64[1024]:y = [];
+    int64:down = raw higher64((raw wide_bits(raw largest_of(x[PAST...KEPT]))) - 25i64, 0i64);
+    int64:i = 0i64;
+    while (i < PAST) decreases (PAST - i) { y[i] = x[PAST + i] >> down; i = i + 1i64; }
+    i = 0i64;
+    while (i < LAP) decreases (LAP - i) { y[i] = (y[i] * window[i]) >> 24i64; y[1023i64 - i] = (y[1023i64 - i] * window[i]) >> 24i64; i = i + 1i64; }
+    int64[25]:alike = [];
+    i = 0i64;
+    while (i <= taps.len) decreases (taps.len + 1i64 - i) { alike[i] = raw along(y[i...PAST], y[0i64...(PAST - i)]); i = i + 1i64; }
+    drop best_taps(alike[0i64...(taps.len + 1i64)], taps);
+    pass NIL;
+};
+func:told_by = int64(fixed int64[]:before, fixed int64[]:taps) never fails {
+    int128:sum = 134217728i128;
+    int64:n = taps.len;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { sum = sum +% ((before[n - 1i64 - k] => int128) *% (taps[k] => int128)); k = k + 1i64; }
+    pass (sum >> 28i128) =>! int64;
+};
+// The root of a / b, up to 1, with 30 fractional bits
+func:root_of_ratio = int64(int64:a, int64:b) pure never fails {
+    if (a >= b) { pass 1073741824i64; }
+    int64:down = raw higher64((raw wide_bits(b)) - 32i64, 0i64);
+    pass (raw whole_root((((a >> down) << 30i64) / (raw higher64(b >> down, 1i64))) << 30i64));
+};
+func:energy_at = int64(fixed int64[]:x, int64:down) never fails {
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < x.len) decreases (x.len - i) { int64:v = x[i] >> down; sum = sum + (v * v); i = i + 1i64; }
+    pass sum;
+};
+// Makes n more values, and 120 for the lap of the next frame. `x` has 2,048 values and room for 120. `keep` says how loud it goes on, with 30 fractional bits.
+pub func:go_on_for = NIL(int64[]:x, fixed int64[]:window, fixed int64[]:taps, int64:period, int64:n, int64:keep) never fails {
+    int64[1024]:e = [];
+    int64:length = raw lower64(2i64 * period, PAST);
+    int64:i = PAST - length;
+    while (i < PAST) decreases (PAST - i) {
+        e[i] = raw between64(x[PAST + i] + (raw told_by(x[(PAST + i - taps.len)...(PAST + i)], taps)), -LOUDEST, LOUDEST);
+        i = i + 1i64;
+    }
+    // Does it get softer?
+    int64:half = length >> 1i64;
+    int64:down = raw higher64((raw wide_bits(raw largest_of(e[(PAST - length)...PAST]))) - 26i64, 0i64);
+    int64:late = 1i64 + (raw energy_at(e[(PAST - half)...PAST], down));
+    int64:early = 1i64 + (raw energy_at(e[(PAST - (2i64 * half))...(PAST - half)], down));
+    int64:decay = raw root_of_ratio(late, early);
+    i = 0i64;
+    while (i + n < KEPT) decreases (KEPT - i) { x[i] = x[i + n]; i = i + 1i64; }
+    int64:from = KEPT - n;
+    int64:all = n + LAP;
+    int64:softer = (keep * decay) >> 30i64;
+    int64[1080]:same = [];
+    int64:j = 0i64;
+    i = 0i64;
+    while (i < all) decreases (all - i) {
+        if (j >= period) { j = j - period; softer = (softer * decay) >> 30i64; }
+        same[i] = x[from - period + j];
+        x[from + i] = (((e[PAST - period + j] >> 6i64) * (softer >> 6i64)) + 131072i64) >> 18i64;
+        j = j + 1i64;
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < all) decreases (all - i) {
+        x[from + i] = raw between64(x[from + i] - (raw told_by(x[(from + i - taps.len)...(from + i)], taps)), -LOUDEST, LOUDEST);
+        i = i + 1i64;
+    }
+    // It must not get louder
+    down = raw higher64((raw wide_bits((raw largest_of(same[0i64...all])) | (raw largest_of(x[from...(from + all)])))) - 26i64, 0i64);
+    int64:loud = raw energy_at(same[0i64...all], down);
+    int64:now = raw energy_at(x[from...(from + all)], down);
+    i = 0i64;
+    if (loud <= now / 5i64) { while (i < all) decreases (all - i) { x[from + i] = 0i64; i = i + 1i64; } }
+    else if (loud < now) {
+        int64:g = (raw root_of_ratio(loud, now)) >> 6i64;
+        while (i < all) decreases (all - i) {
+            int64:v = is (i < LAP) : 16777216i64 - ((window[raw lower64(i, 119i64)] * (16777216i64 - g)) >> 24i64) : g;
+            x[from + i] = ((x[from + i] * v) + 8388608i64) >> 24i64;
+            i = i + 1i64;
+        }
+    }
+    pass NIL;
+};

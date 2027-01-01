@@ -1,0 +1,61 @@
+mod:md5;
+
+// MD5 (RFC 1321), by which a FLAC file says what its samples are. It protects against nothing but accidents.
+
+pub struct:Md5 = { uint32[4]:state; uint8[64]:block; int64:length; };
+pub func:md5_begin = Md5() never fails { pass Md5{ state: [1732584193u32, 4023233417u32, 2562383102u32, 271733878u32], block: [], length: 0i64 }; };
+
+fixed uint32[64]:SINES = [
+    3614090360u32, 3905402710u32, 606105819u32, 3250441966u32, 4118548399u32, 1200080426u32, 2821735955u32, 4249261313u32, 1770035416u32, 2336552879u32, 4294925233u32, 2304563134u32, 1804603682u32, 4254626195u32, 2792965006u32, 1236535329u32,
+    4129170786u32, 3225465664u32, 643717713u32, 3921069994u32, 3593408605u32, 38016083u32, 3634488961u32, 3889429448u32, 568446438u32, 3275163606u32, 4107603335u32, 1163531501u32, 2850285829u32, 4243563512u32, 1735328473u32, 2368359562u32,
+    4294588738u32, 2272392833u32, 1839030562u32, 4259657740u32, 2763975236u32, 1272893353u32, 4139469664u32, 3200236656u32, 681279174u32, 3936430074u32, 3572445317u32, 76029189u32, 3654602809u32, 3873151461u32, 530742520u32, 3299628645u32,
+    4096336452u32, 1126891415u32, 2878612391u32, 4237533241u32, 1700485571u32, 2399980690u32, 4293915773u32, 2240044497u32, 1873313359u32, 4264355552u32, 2734768916u32, 1309151649u32, 4149444226u32, 3174756917u32, 718787259u32, 3951481745u32];
+fixed uint32[16]:TURNS = [7u32, 12u32, 17u32, 22u32, 5u32, 9u32, 14u32, 20u32, 4u32, 11u32, 16u32, 23u32, 6u32, 10u32, 15u32, 21u32];
+
+func:md5_block = NIL(Md5->:m) never fails {
+    uint32[16]:w = [];
+    int64:i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) {
+        w[i] = (m.block[4i64 * i] => uint32) | ((m.block[(4i64 * i) + 1i64] => uint32) << 8u32) | ((m.block[(4i64 * i) + 2i64] => uint32) << 16u32) | ((m.block[(4i64 * i) + 3i64] => uint32) << 24u32);
+        i = i + 1i64;
+    }
+    uint32:a = m.state[0i64];
+    uint32:b = m.state[1i64];
+    uint32:c = m.state[2i64];
+    uint32:d = m.state[3i64];
+    i = 0i64;
+    while (i < 64i64) decreases (64i64 - i) {
+        int64:round = i >> 4i64;
+        uint32:f = is (round == 0i64) : (b & c) | ((~b) & d) : (is (round == 1i64) : (d & b) | ((~d) & c) : (is (round == 2i64) : b ^ c ^ d : c ^ (b | (~d))));
+        int64:g = is (round == 0i64) : i : (is (round == 1i64) : (5i64 * i) + 1i64 : (is (round == 2i64) : (3i64 * i) + 5i64 : 7i64 * i));
+        uint32:v = a +% f +% SINES[i] +% w[g & 15i64];
+        uint32:by = TURNS[(4i64 * round) + (i & 3i64)];
+        a = d;
+        d = c;
+        c = b;
+        b = b +% ((v << by) | (v >> (32u32 - by)));
+        i = i + 1i64;
+    }
+    m.state[0i64] = m.state[0i64] +% a;
+    m.state[1i64] = m.state[1i64] +% b;
+    m.state[2i64] = m.state[2i64] +% c;
+    m.state[3i64] = m.state[3i64] +% d;
+    pass NIL;
+};
+pub func:md5_byte = NIL(Md5->:m, uint8:v) never fails {
+    m.block[m.length & 63i64] = v;
+    m.length = m.length + 1i64;
+    if ((m.length & 63i64) == 0i64) { drop md5_block(m); }
+    pass NIL;
+};
+pub func:md5_end = uint8[16](Md5->:m) never fails {
+    int64:bits = 8i64 * m.length;
+    drop md5_byte(m, 128u8);
+    while ((m.length & 63i64) != 56i64) decreases (64i64 - ((m.length + 8i64) & 63i64)) { drop md5_byte(m, 0u8); }
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop md5_byte(m, ((bits >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; }
+    uint8[16]:out = [];
+    i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { out[i] = ((m.state[i >> 2i64] >> ((8i64 * (i & 3i64)) =>! uint32)) & 255u32) =>! uint8; i = i + 1i64; }
+    pass out;
+};

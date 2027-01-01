@@ -1,0 +1,18 @@
+mod:npkaudio_api;
+
+// Everything that an application needs, and the errors that its `failsafe` has to name.
+pub use "../contracts/audio_types.npk".*;
+pub use "../engine/audio_engine.npk".*;
+pub use "../engine/audio_file.npk".*;
+pub use "../engine/feeder.npk".{NO_TIME};
+pub use "../engine/earcons.npk".*;
+pub use "../dsp/fixed_math.npk".{gain_of_db};
+pub use "../dsp/channels.npk".{Speaker, Speakers, ChannelOrder, usual_speakers};
+// To write files, and to change samples
+pub use "../codecs/wav.npk".{wav_begin, wav_encode};
+pub use "../codecs/flac_encoder.npk".*;
+pub use "../dsp/filters.npk".{FilterKind, Biquad, BiquadPast, make_biquad, filtered};
+pub use "../dsp/resampler.npk".{Resampler, new_resampler, resample, finish_resampling};
+pub use "../backends/linux_alsa_pcm.npk".{SoundDevice, sound_devices};
+pub use "../../../nitpick/lib/nbridge.npk".{EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError};
+pub use "../../../npkbus/src/contracts/types_errors.npk".{EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending};

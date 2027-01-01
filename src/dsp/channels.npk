@@ -1,0 +1,125 @@
+mod:channels;
+
+// Which loudspeaker each channel is for, and how many channels become two.
+use "../contracts/audio_types.npk".*;
+
+#[derive(Copy)]
+pub enum:Speaker = { Left; Right; Middle; Low; BackLeft; BackRight; SideLeft; SideRight; BackMiddle; Other; };
+// The order of channels differs from one kind of file to another.
+#[derive(Copy)]
+pub enum:ChannelOrder = { Wave; Vorbis; Aac; };         // WAV and FLAC; Opus; AAC
+
+pub struct:Speakers = { Speaker[8]:each; int64:count; };
+func:speaker = Speaker(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass Speaker.Left; }, (1i64) { pass Speaker.Right; }, (2i64) { pass Speaker.Middle; }, (3i64) { pass Speaker.Low; }, (4i64) { pass Speaker.BackLeft; }, (5i64) { pass Speaker.BackRight; },
+        (6i64) { pass Speaker.SideLeft; }, (7i64) { pass Speaker.SideRight; }, (8i64) { pass Speaker.BackMiddle; }, (*) { pass Speaker.Other; }
+    }
+};
+// The usual arrangement of 1 to 8 channels. Anything else is Other.
+pub func:usual_speakers = Speakers(int64:channels, ChannelOrder:order) never fails {
+    Speakers:s = Speakers{ each: [Speaker.Other, Speaker.Other, Speaker.Other, Speaker.Other, Speaker.Other, Speaker.Other, Speaker.Other, Speaker.Other], count: raw between64(channels, 1i64, 8i64) };
+    int64[8]:k = [];
+    pick (s.count) {
+        (1i64) { k = [2i64, 9i64, 9i64, 9i64, 9i64, 9i64, 9i64, 9i64]; },
+        (2i64) { k = [0i64, 1i64, 9i64, 9i64, 9i64, 9i64, 9i64, 9i64]; },
+        (3i64) { k = is (order == ChannelOrder.Wave) : [0i64, 1i64, 2i64, 9i64, 9i64, 9i64, 9i64, 9i64] : (is (order == ChannelOrder.Vorbis) : [0i64, 2i64, 1i64, 9i64, 9i64, 9i64, 9i64, 9i64] : [2i64, 0i64, 1i64, 9i64, 9i64, 9i64, 9i64, 9i64]); },
+        (4i64) { k = is (order == ChannelOrder.Aac) : [2i64, 0i64, 1i64, 8i64, 9i64, 9i64, 9i64, 9i64] : [0i64, 1i64, 4i64, 5i64, 9i64, 9i64, 9i64, 9i64]; },
+        (5i64) { k = is (order == ChannelOrder.Wave) : [0i64, 1i64, 2i64, 4i64, 5i64, 9i64, 9i64, 9i64] : (is (order == ChannelOrder.Vorbis) : [0i64, 2i64, 1i64, 4i64, 5i64, 9i64, 9i64, 9i64] : [2i64, 0i64, 1i64, 4i64, 5i64, 9i64, 9i64, 9i64]); },
+        (6i64) { k = is (order == ChannelOrder.Wave) : [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 9i64, 9i64] : (is (order == ChannelOrder.Vorbis) : [0i64, 2i64, 1i64, 4i64, 5i64, 3i64, 9i64, 9i64] : [2i64, 0i64, 1i64, 4i64, 5i64, 3i64, 9i64, 9i64]); },
+        (7i64) { k = is (order == ChannelOrder.Vorbis) : [0i64, 2i64, 1i64, 6i64, 7i64, 8i64, 3i64, 9i64] : (is (order == ChannelOrder.Wave) : [0i64, 1i64, 2i64, 3i64, 8i64, 6i64, 7i64, 9i64] : [2i64, 0i64, 1i64, 6i64, 7i64, 8i64, 3i64, 9i64]); },
+        (*) { k = is (order == ChannelOrder.Wave) : [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64] : (is (order == ChannelOrder.Vorbis) : [0i64, 2i64, 1i64, 6i64, 7i64, 4i64, 5i64, 3i64] : [2i64, 0i64, 1i64, 6i64, 7i64, 4i64, 5i64, 3i64]); }
+    }
+    int64:i = 0i64;
+    while (i < s.count) decreases (s.count - i) { s.each[i] = raw speaker(k[i]); i = i + 1i64; }
+    pass s;
+};
+// As the mask of a WAV file says; without one, or when it names another number of them, the usual ones.
+pub func:masked_speakers = Speakers(int64:channels, int64:mask) never fails {
+    Speakers:s = raw usual_speakers(channels, ChannelOrder.Wave);
+    int64:n = 0i64;
+    int64:k = 0i64;
+    while (k < 18i64) decreases (18i64 - k) { if (((mask >> k) & 1i64) == 1i64) { n = n + 1i64; } k = k + 1i64; }
+    if (n != channels) { pass s; }
+    n = 0i64;
+    k = 0i64;
+    while ((k < 18i64) && (n < s.count)) decreases (18i64 - k) {
+        if (((mask >> k) & 1i64) == 1i64) {
+            // 6 and 7 are between the left or right and the middle, 9 and 10 at the sides
+            Speaker:p = Speaker.Other;
+            pick (k) { (0i64, 1i64, 2i64, 3i64, 4i64, 5i64) { p = raw speaker(k); }, (6i64) { p = Speaker.Left; }, (7i64) { p = Speaker.Right; }, (8i64) { p = Speaker.BackMiddle; }, (9i64) { p = Speaker.SideLeft; }, (10i64) { p = Speaker.SideRight; }, (*) { } }
+            s.each[n] = p;
+            n = n + 1i64;
+        }
+        k = k + 1i64;
+    }
+    pass s;
+};
+
+// How much of each channel the left and the right one of two get, with 30 fractional bits. For the usual arrangements these are the numbers of RFC 7845, section 5.1.1.5: sound from behind is also heard a little on the other
+// side, and the sum is 1, or 2 when there are five channels and more, which are seldom all loud.
+pub struct:TwoOf = { int64[8]:left; int64[8]:right; int64:count; };
+fixed int64:ONE = 1073741824i64;
+fixed int64:HALF_POWER = 759250125i64;          // the root of 1/2
+fixed int64:NEAR_SIDE = 929887697i64;           // the root of 3/4
+fixed int64:BEHIND = 657529896i64;              // the root of 3/8
+pub func:two_of = TwoOf(Speakers->:s) never fails {
+    TwoOf:t = TwoOf{ left: [], right: [], count: s.count };
+    if (s.count == 1i64) { t.left[0i64] = ONE; t.right[0i64] = ONE; pass t; }
+    if (s.count == 2i64) { t.left[0i64] = ONE; t.right[1i64] = ONE; pass t; }
+    int64:sum_l = 0i64;
+    int64:sum_r = 0i64;
+    int64:i = 0i64;
+    while (i < s.count) decreases (s.count - i) {
+        int64:l = 0i64;
+        int64:r = 0i64;
+        pick (s.each[i]) {
+            (Speaker.Left) { l = ONE; },
+            (Speaker.Right) { r = ONE; },
+            (Speaker.Middle, Speaker.Low) { l = HALF_POWER; r = HALF_POWER; },
+            (Speaker.BackLeft, Speaker.SideLeft) { l = NEAR_SIDE; r = ONE / 2i64; },
+            (Speaker.BackRight, Speaker.SideRight) { l = ONE / 2i64; r = NEAR_SIDE; },
+            (Speaker.BackMiddle) { l = BEHIND; r = BEHIND; },
+            (*) { l = ONE / 2i64; r = ONE / 2i64; }
+        }
+        t.left[i] = l;
+        t.right[i] = r;
+        sum_l = sum_l + l;
+        sum_r = sum_r + r;
+        i = i + 1i64;
+    }
+    int64:all = is (s.count > 4i64) : 2i64 : 1i64;
+    i = 0i64;
+    while (i < s.count) decreases (s.count - i) {
+        if (sum_l > 0i64) { t.left[i] = (((t.left[i] * all) => int128) * (ONE => int128) / (sum_l => int128)) =>! int64; }
+        if (sum_r > 0i64) { t.right[i] = (((t.right[i] * all) => int128) * (ONE => int128) / (sum_r => int128)) =>! int64; }
+        i = i + 1i64;
+    }
+    pass t;
+};
+// Samples with `t.count` channels become some with two, behind those in `out`.
+pub func:to_two = NIL(TwoOf->:t, fixed int32[]:samples, List<int32>->:out) never fails {
+    int64:n = t.count;
+    int64:i = 0i64;
+    while (i + n <= samples.len) decreases (samples.len - i) {
+        int64:l = 536870912i64;
+        int64:r = 536870912i64;
+        if (n == 1i64) { l = samples[i] => int64; r = l; }
+        else if (n == 2i64) { l = samples[i] => int64; r = samples[i + 1i64] => int64; }
+        else {
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                int64:v = samples[i + k] => int64;
+                l = l + (v * t.left[k]);
+                r = r + (v * t.right[k]);
+                k = k + 1i64;
+            }
+            l = l >> 30i64;
+            r = r >> 30i64;
+        }
+        drop list_push(out, (raw in_q30(l)) =>! int32);
+        drop list_push(out, (raw in_q30(r)) =>! int32);
+        i = i + n;
+    }
+    pass NIL;
+};

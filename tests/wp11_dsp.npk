@@ -1,0 +1,133 @@
+mod:wp11_dsp;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/dsp/fixed_math.npk".*;
+use "../src/dsp/filters.npk".*;
+use "../src/dsp/limiter.npk".*;
+use "../src/dsp/resampler.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:signed32 = int64(fixed uint8[]:b, int64:at) never fails {
+    int64:v = (b[at] => int64) | ((b[at + 1i64] => int64) << 8i64) | ((b[at + 2i64] => int64) << 16i64) | ((b[at + 3i64] => int64) << 24i64);
+    pass (is (v >= 2147483648i64) : v - 4294967296i64 : v);
+};
+func:kind_at = FilterKind(int64:k) pure never fails {
+    pick (k) { (0i64) { pass FilterKind.LowPass; }, (1i64) { pass FilterKind.HighPass; }, (2i64) { pass FilterKind.BandPass; }, (3i64) { pass FilterKind.Notch; }, (4i64) { pass FilterKind.Peak; }, (5i64) { pass FilterKind.LowShelf; }, (*) { pass FilterKind.HighShelf; } }
+};
+// n[0] says what is asked: 0 functions of numbers of 64 bits, 1 a filter (kind, rate, hertz, q, dB) for samples of one channel, 2 another rate (from, to, channels), 3 the limiter (rate, ceiling) for two channels,
+// 4 a ramp of loudness (from, to, frames), 5 places between two loudspeakers.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    List<int32>:x = raw list_init::<int32>(8192i64);
+    List<int32>:y = raw list_init::<int32>(8192i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:f = b[c.from...c.to];
+        o.n = 0i64;
+        int64:i = 0i64;
+        int64:status = 0i64;
+        drop list_clear(@x);
+        drop list_clear(@y);
+        if ((c.n[0i64] >= 1i64) && (c.n[0i64] <= 3i64)) { while (i + 4i64 <= f.len) decreases (f.len - i) { drop list_push(@x, (raw signed32(f, i)) =>! int32); i = i + 4i64; } }
+        i = 0i64;
+        pick (c.n[0i64]) {
+            (0i64) {
+                while (i + 8i64 <= f.len) decreases (f.len - i) {
+                    int64:v = raw get64(f, i);
+                    drop put64(@o, raw sine_q60(v)); drop put64(@o, raw cosine_q60(v)); drop put64(@o, raw power_of_two_q30(v >> 24i64)); drop put64(@o, raw gain_of_db(v >> 38i64));
+                    drop put64(@o, raw root_of((v & 4611686018427387903i64) => int128 << 60i128)); drop put64(@o, raw bessel_i0_q40((v >> 18i64) & 17592186044415i64));
+                    i = i + 8i64;
+                }
+            },
+            (1i64) {
+                Biquad:q = raw make_biquad(raw kind_at(c.n[1i64]), c.n[2i64], c.n[3i64], c.n[4i64], c.n[5i64]);
+                BiquadPast:p = FROM_SILENCE;
+                while (i < x.count) decreases (x.count - i) { drop put32(@o, raw filtered(@q, @p, x[i] => int64)); i = i + 1i64; }
+            },
+            (2i64) {
+                Resampler:r = raw new_resampler(c.n[1i64], c.n[2i64], c.n[3i64]);
+                status = r.status =>! int64;
+                // In pieces of any size
+                int64:n = c.n[3i64];
+                int64:step = 1i64;
+                while ((i < x.count) && (status == 0i64)) decreases (x.count - i) {
+                    int64:to = raw lower64(i + (step * n), x.count);
+                    drop resample(@r, x[i...to], @y);
+                    i = to;
+                    step = ((step * 7i64) + 3i64) % 5000i64;
+                }
+                drop finish_resampling(@r, @y);
+                i = 0i64;
+                while (i < y.count) decreases (y.count - i) { drop put32(@o, y[i] => int64); i = i + 1i64; }
+            },
+            (3i64) {
+                Limiter:l = raw new_limiter(c.n[1i64], c.n[2i64]);
+                while (i + 1i64 < x.count) decreases (x.count - i) {
+                    TwoSamples:s = raw limited(@l, (x[i] => int64) << c.n[3i64], (x[i + 1i64] => int64) << c.n[3i64]);
+                    drop put32(@o, s.left); drop put32(@o, s.right);
+                    i = i + 2i64;
+                }
+                status = l.least;
+            },
+            (4i64) {
+                GainRamp:g = raw steady_gain(c.n[1i64]);
+                drop ramp_to(@g, c.n[2i64], c.n[3i64]);
+                while (i < c.n[3i64] + 5i64) decreases (c.n[3i64] + 5i64 - i) { drop put64(@o, raw next_gain(@g)); i = i + 1i64; }
+            },
+            (*) { while (i + 8i64 <= f.len) decreases (f.len - i) { TwoGains:g = raw pan_gains(raw get64(f, i)); drop put64(@o, g.left); drop put64(@o, g.right); i = i + 8i64; } }
+        }
+        drop answer(status, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    }
+    pass NIL;
+};
+
+// For NIKOS: a filter with any settings, and any samples; the limiter, too.
+pub func:proof_filters = int32() never fails {
+    Biquad:q = raw make_biquad(raw kind_at(raw veil_int(0i64, 0i64, 6i64)), raw veil_any(48000i64), raw veil_any(1000i64), raw veil_any(46341i64), raw veil_any(0i64));
+    BiquadPast:p = FROM_SILENCE;
+    int64:v = raw filtered(@q, @p, raw veil_any(1i64));
+    v = raw filtered(@q, @p, raw veil_any(2i64));
+    TwoGains:g = raw pan_gains(raw veil_any(3i64));
+    GainRamp:r = raw steady_gain(raw veil_any(4i64));
+    drop ramp_to(@r, raw veil_any(5i64), raw veil_any(6i64));
+    v = v + (raw next_gain(@r)) + g.left;
+    if ((v == 12345i64) && (g.left == 7i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_limiter = int32() never fails {
+    Limiter:l = raw new_limiter(raw veil_any(48000i64), raw veil_any(-65536i64));
+    int64:i = 0i64;
+    while (i < 200i64) decreases (200i64 - i) { TwoSamples:s = raw limited(@l, raw veil_any(i), raw veil_any(7i64)); if (s.left > ONE_Q30) { pass 1i32; } i = i + 1i64; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); exit 0i32; }
+    exit (raw proof_filters()) + (raw proof_limiter());
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

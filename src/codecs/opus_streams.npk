@@ -1,0 +1,157 @@
+mod:opus_streams;
+
+// Opus with one to eight channels (RFC 7845, section 5.1): a packet has one or more streams, of one or two channels each, and a table says which goes to which loudspeaker.
+use "../contracts/audio_types.npk".*;
+use "../dsp/fixed_math.npk".{gain_of_db};
+use "../dsp/channels.npk".*;
+use "./opus.npk".*;
+
+pub fixed int64:OPUS_RATE = 48000i64;
+pub fixed int64:OPUS_PREROLL = 3840i64;          // 80 ms, after which a decoder that begins in the middle sounds like one that didn't
+
+pub struct:OpusHead = {
+    AudioStatus:status;
+    int64:channels;
+    int64:delay;                                // samples at the beginning that nobody should hear
+    int64:rate;                                 // of what was encoded; it is played at 48 kHz
+    int64:gain_db;                              // with 8 fractional bits
+    int64:family;                               // 0 for one or two channels, 1 for loudspeakers in the order of Vorbis, 255 for channels without a place
+    int64:streams; int64:pairs;                 // the first `pairs` streams have two channels
+    int64[8]:source;                            // for each channel: which one of the streams' it is, or 255 for silence
+};
+func:read16 = int64(fixed uint8[]:b, int64:at, bool:high_first) never fails {
+    int64:x = b[at] => int64;
+    int64:y = b[at + 1i64] => int64;
+    pass (is (high_first) : (256i64 * x) + y : (256i64 * y) + x);
+};
+pub func:is_opus_head = bool(fixed uint8[]:b) never fails {
+    if (b.len < 19i64) { pass false; }
+    uint8[8]:name = [79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { if (b[i] != name[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+// The first packet of an Ogg stream, or what Matroska keeps in CodecPrivate, or the contents of the box dOps of an MP4 file.
+pub func:opus_head = OpusHead(fixed uint8[]:b, PrivateForm:form) never fails {
+    OpusHead:h = OpusHead{ status: AudioStatus.Damaged, channels: 0i64, delay: 0i64, rate: 48000i64, gain_db: 0i64, family: 0i64, streams: 1i64, pairs: 0i64, source: [255i64, 255i64, 255i64, 255i64, 255i64, 255i64, 255i64, 255i64] };
+    bool:mp4 = (form == PrivateForm.Mp4);
+    int64:at = is (mp4) : 0i64 : 8i64;
+    if (!mp4) { if (!(raw is_opus_head(b))) { h.status = AudioStatus.NotThis; pass h; } }
+    if (b.len < at + 11i64) { pass h; }
+    // A version that isn't compatible has other high bits
+    if (b[at] > 15u8) { h.status = AudioStatus.Unsupported; pass h; }
+    h.channels = b[at + 1i64] => int64;
+    h.delay = raw read16(b, at + 2i64, mp4);
+    h.rate = is (mp4) : (65536i64 * (raw read16(b, at + 4i64, true))) + (raw read16(b, at + 6i64, true)) : (raw read16(b, at + 4i64, false)) + (65536i64 * (raw read16(b, at + 6i64, false)));
+    int64:gain = raw read16(b, at + 8i64, mp4);
+    h.gain_db = is (gain >= 32768i64) : gain - 65536i64 : gain;
+    h.family = b[at + 10i64] => int64;
+    if (h.channels == 0i64) { pass h; }
+    if (h.family == 0i64) {
+        if (h.channels > 2i64) { pass h; }
+        h.pairs = h.channels - 1i64;
+        h.source[0i64] = 0i64;
+        h.source[1i64] = 1i64;
+        h.status = AudioStatus.Ok;
+        pass h;
+    }
+    if (((h.family != 1i64) && (h.family != 255i64)) || (h.channels > MOST_CHANNELS)) { h.status = AudioStatus.Unsupported; pass h; }
+    if (b.len < at + 13i64 + h.channels) { pass h; }
+    h.streams = b[at + 11i64] => int64;
+    h.pairs = b[at + 12i64] => int64;
+    if ((h.streams == 0i64) || (h.pairs > h.streams) || (h.streams + h.pairs > 255i64)) { pass h; }
+    int64:i = 0i64;
+    while (i < h.channels) decreases (h.channels - i) {
+        int64:v = b[at + 13i64 + i] => int64;
+        if ((v != 255i64) && (v >= h.streams + h.pairs)) { pass h; }
+        h.source[i] = v;
+        i = i + 1i64;
+    }
+    h.status = AudioStatus.Ok;
+    pass h;
+};
+pub func:opus_speakers = Speakers(OpusHead->:h) never fails {
+    Speakers:s = raw usual_speakers(h.channels, ChannelOrder.Vorbis);
+    if (h.family == 255i64) { int64:i = 0i64; while (i < 8i64) decreases (8i64 - i) { s.each[i] = Speaker.Other; i = i + 1i64; } }
+    pass s;
+};
+
+pub struct:OpusStreams = {
+    OpusHead:head;
+    List<OpusDecoder>:each;
+    List<int32>:sound;                          // of all streams, one behind the other
+    int64:gain;
+    int64:last;                                 // how many samples the last packet had
+};
+pub func:opus_streams = OpusStreams(OpusHead->:head) never fails {
+    OpusHead:h = <-head;
+    OpusStreams:s = OpusStreams{ head: h, each: raw list_init::<OpusDecoder>(raw higher64(1i64, h.streams)), sound: raw list_init::<int32>(4096i64), gain: raw gain_of_db(h.gain_db << 8i64), last: 960i64 };
+    int64:i = 0i64;
+    while (i < h.streams) decreases (h.streams - i) { drop list_push(@s.each, raw opus_decoder(i >= h.pairs)); i = i + 1i64; }
+    pass move(s);
+};
+// The channels where they belong, as loud as the head says
+func:hand_out = NIL(OpusStreams->:s, int64:n, List<int32>->:out) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:c = 0i64;
+        while (c < s.head.channels) decreases (s.head.channels - c) {
+            int64:from = s.head.source[c];
+            int64:v = 0i64;
+            if (from != 255i64) {
+                int64:stream = is (from < 2i64 * s.head.pairs) : from >> 1i64 : from - s.head.pairs;
+                v = s.sound[(2i64 * ((stream * n) + i)) + (is (from < 2i64 * s.head.pairs) : from & 1i64 : 0i64)] => int64;
+            }
+            if (s.head.gain_db != 0i64) { v = (((v => int128) * (s.gain => int128)) >> 30i128) =>! int64; }
+            drop list_push(out, (raw in_q30(v)) =>! int32);
+            c = c + 1i64;
+        }
+        i = i + 1i64;
+    }
+    s.last = n;
+    pass NIL;
+};
+// The packet in b[from...stop] as sound, behind what is in `out`. The answer is Ok, Damaged when nothing came of it, or MoreBytes when it was heard, but contradicts itself.
+pub func:opus_streams_decode = AudioStatus(OpusStreams->:s, fixed uint8[]:b, int64:from, int64:stop, List<int32>->:out) never fails {
+    // First whether all of it can be read: then no stream knows more than another
+    int64:at = from;
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < s.head.streams) decreases (s.head.streams - i) {
+        OpusPacket:p = raw opus_packet(b, at, stop, i + 1i64 < s.head.streams);
+        if (p.status != AudioStatus.Ok) { pass p.status; }
+        int64:length = p.frames * p.length;
+        if ((length > OPUS_LONGEST) || ((i > 0i64) && (length != n))) { pass AudioStatus.Damaged; }
+        n = length;
+        at = at + p.used;
+        i = i + 1i64;
+    }
+    drop list_clear(@s.sound);
+    at = from;
+    i = 0i64;
+    bool:good = true;
+    while (i < s.head.streams) decreases (s.head.streams - i) {
+        OpusPacket:p = raw opus_packet(b, at, stop, i + 1i64 < s.head.streams);
+        good = (raw opus_decode(@s.each[i], b, @p, @s.sound)) && good;
+        at = at + p.used;
+        i = i + 1i64;
+    }
+    drop hand_out(s, n, out);
+    pass (is (good) : AudioStatus.Ok : AudioStatus.MoreBytes);
+};
+// n samples for something that was lost; 0 for as many as the last packet had
+pub func:opus_streams_lost = NIL(OpusStreams->:s, int64:n, List<int32>->:out) never fails {
+    int64:m = is (n <= 0i64) : s.last : raw lower64(n, OPUS_LONGEST);
+    m = m - (m % 120i64);
+    drop list_clear(@s.sound);
+    int64:i = 0i64;
+    while (i < s.head.streams) decreases (s.head.streams - i) { drop opus_lost(@s.each[i], m, @s.sound); i = i + 1i64; }
+    if (m > 0i64) { drop hand_out(s, m, out); }
+    pass NIL;
+};
+// As if it had just been made
+pub func:opus_streams_reset = NIL(OpusStreams->:s) never fails {
+    int64:i = 0i64;
+    while (i < s.each.count) decreases (s.each.count - i) { s.each[i] = raw opus_decoder(i >= s.head.pairs); i = i + 1i64; }
+    pass NIL;
+};

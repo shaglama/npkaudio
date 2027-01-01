@@ -1,0 +1,164 @@
+mod:audio_file;
+
+// Files with sound, whatever they are: WAV and RF64, FLAC, and Ogg with Opus. The bytes of the whole file are the caller's, and are given to each call.
+use "../contracts/audio_types.npk".*;
+use "../codecs/wav.npk".*;
+use "../codecs/flac.npk".*;
+use "../codecs/ogg.npk".{CommentAt, find_comment};
+use "../codecs/opus_file.npk".*;
+use "../codecs/opus_streams.npk".{opus_speakers, OpusHead};
+use "../dsp/channels.npk".*;
+use "./to_mix.npk".*;
+
+#[derive(Copy)]
+pub enum:AudioFileKind = { Unknown; Wav; Flac; OggOpus; };
+pub struct:AudioFile = {
+    AudioStatus:status; AudioFileKind:kind;
+    int64:rate; int64:channels;
+    int64:frames;                               // of each channel; 0 when the file doesn't say
+    Speakers:speakers;
+    int64:at;                                   // the sample that is read next
+    int64:byte;                                 // where that is in a WAV or FLAC file
+    int64:skip;                                 // samples of the next block that come before it
+    WavInfo:wav; FlacInfo:flac; FlacDecoder:decoder; OpusFile:opus;
+    List<int32>:block;
+};
+pub func:audio_open = AudioFile(fixed uint8[]:b) never fails {
+    AudioFile:f = AudioFile{ status: AudioStatus.NotThis, kind: AudioFileKind.Unknown, rate: 0i64, channels: 0i64, frames: 0i64, speakers: raw usual_speakers(2i64, ChannelOrder.Wave), at: 0i64, byte: 0i64, skip: 0i64,
+                             wav: raw wav_open(b), flac: raw flac_open(b), decoder: raw flac_decoder(), opus: raw opus_open(b), block: raw list_init::<int32>(4096i64) };
+    if ((f.wav.status != AudioStatus.NotThis) && ((f.wav.status != AudioStatus.MoreBytes) || (b.len >= 12i64))) {
+        f.kind = AudioFileKind.Wav;
+        f.status = is (f.wav.status == AudioStatus.MoreBytes) : AudioStatus.Damaged : f.wav.status;
+        if (f.status != AudioStatus.Ok) { pass move(f); }
+        f.rate = f.wav.rate;
+        f.channels = f.wav.channels;
+        // What the file says may be more than there is
+        int64:bytes = raw higher64(b.len - f.wav.data_from, 0i64);
+        if (f.wav.data_bytes >= 0i64) { bytes = raw lower64(bytes, f.wav.data_bytes); }
+        f.wav.data_bytes = bytes;
+        f.frames = (bytes / (raw higher64(f.wav.block, 1i64))) * f.wav.block_frames;
+        f.byte = f.wav.data_from;
+        f.speakers = raw masked_speakers(f.channels, f.wav.mask);
+        pass move(f);
+    }
+    if (f.opus.status != AudioStatus.NotThis) {
+        f.kind = AudioFileKind.OggOpus;
+        f.status = f.opus.status;
+        f.rate = 48000i64;
+        f.channels = f.opus.channels;
+        f.frames = f.opus.frames;
+        if (f.status == AudioStatus.Ok) { OpusHead:h = f.opus.streams.head; f.speakers = raw opus_speakers(@h); }
+        pass move(f);
+    }
+    if ((f.flac.status != AudioStatus.NotThis) && (b.len > 4i64)) {
+        f.kind = AudioFileKind.Flac;
+        f.status = is (f.flac.status == AudioStatus.MoreBytes) : AudioStatus.Damaged : f.flac.status;
+        f.rate = f.flac.rate;
+        f.channels = f.flac.channels;
+        f.frames = f.flac.frames;
+        f.byte = f.flac.data_from;
+        f.speakers = raw usual_speakers(f.channels, ChannelOrder.Wave);
+    }
+    pass move(f);
+};
+// Some more samples behind those in `out`, about as many as a block has. End when there are none any more; Damaged for what can't be read, behind which it may go on.
+pub func:audio_read = AudioStatus(AudioFile->:f, fixed uint8[]:b, List<int32>->:out) never fails {
+    if (f.status != AudioStatus.Ok) { pass f.status; }
+    int64:before = (<-out).count;
+    AudioStatus:s = AudioStatus.Ok;
+    pick (f.kind) {
+        (AudioFileKind.Wav) {
+            int64:stop = raw lower64(f.wav.data_from + f.wav.data_bytes, b.len);
+            int64:blocks = raw lower64((stop - f.byte) / f.wav.block, raw higher64(4096i64 / f.wav.block_frames, 1i64));
+            if (blocks <= 0i64) { pass AudioStatus.End; }
+            drop list_clear(@f.block);
+            int64:n = raw wav_decode(@f.wav, b[(f.byte)...(f.byte + (blocks * f.wav.block))], 1048576i64, @f.block);
+            f.byte = f.byte + (blocks * f.wav.block);
+            drop hand_on(f, n, out);
+        },
+        (AudioFileKind.Flac) {
+            if (f.byte >= b.len) { pass AudioStatus.End; }
+            drop list_clear(@f.block);
+            FlacFrame:r = raw flac_decode_frame(@f.decoder, @f.flac, b, f.byte, @f.block);
+            if (r.status == AudioStatus.Ok) {
+                f.byte = f.byte + r.used;
+                // A frame may have other channels than the file says, or be one that doesn't belong here
+                if (r.channels != f.channels) { pass AudioStatus.Damaged; }
+                drop flac_to_q30(f.block[0i64...f.block.count], r.bits);
+                drop hand_on(f, r.frames, out);
+            }
+            else {
+                if (r.status == AudioStatus.End) { pass AudioStatus.End; }
+                int64:next = raw flac_next_frame(@f.flac, b, f.byte + 1i64);
+                if (next < 0i64) { f.byte = b.len; pass AudioStatus.End; }
+                f.byte = next;
+                pass AudioStatus.Damaged;
+            }
+        },
+        (AudioFileKind.OggOpus) { s = raw opus_read(@f.opus, b, out); },
+        (*) { pass AudioStatus.NotThis; }
+    }
+    f.at = f.at + (((<-out).count - before) / (raw higher64(f.channels, 1i64)));
+    pass s;
+};
+func:hand_on = NIL(AudioFile->:f, int64:n, List<int32>->:out) never fails {
+    int64:left_out = raw lower64(f.skip, n);
+    f.skip = f.skip - left_out;
+    int64:i = left_out * f.channels;
+    while (i < f.block.count) decreases (f.block.count - i) { drop list_push(out, f.block[i]); i = i + 1i64; }
+    pass NIL;
+};
+// What is read next begins with this sample.
+pub func:audio_go = NIL(AudioFile->:f, fixed uint8[]:b, int64:frame) never fails {
+    if (f.status != AudioStatus.Ok) { pass NIL; }
+    int64:to = raw higher64(frame, 0i64);
+    if (f.frames > 0i64) { to = raw lower64(to, f.frames); }
+    pick (f.kind) {
+        (AudioFileKind.Wav) {
+            int64:block = to / f.wav.block_frames;
+            f.byte = f.wav.data_from + (block * f.wav.block);
+            f.skip = to - (block * f.wav.block_frames);
+        },
+        (AudioFileKind.Flac) {
+            int64:at = raw flac_find(@f.flac, b, to);
+            f.byte = is (at < 0i64) : b.len : at;
+            f.skip = 0i64;
+            if (at >= 0i64) {
+                drop list_clear(@f.block);
+                FlacFrame:r = raw flac_decode_frame(@f.decoder, @f.flac, b, at, @f.block);
+                if (r.status == AudioStatus.Ok) { f.skip = raw between64(to - r.first, 0i64, r.frames); }
+            }
+        },
+        (AudioFileKind.OggOpus) { drop opus_go(@f.opus, to); },
+        (*) { }
+    }
+    f.at = to;
+    pass NIL;
+};
+// What the file says of itself: TITLE, ARTIST, R128_TRACK_GAIN and so on. Empty when it doesn't.
+pub func:audio_comment = List<uint8>(AudioFile->:f, string:name) never fails {
+    List<uint8>:v = raw list_init::<uint8>(32i64);
+    if (f.kind == AudioFileKind.OggOpus) {
+        CommentAt:c = raw find_comment(f.opus.tags[0i64...f.opus.tags.count], string_bytes(name), 0i64);
+        int64:i = c.from;
+        while ((i >= 0i64) && (i < c.stop)) decreases (c.stop - i) { drop list_push(@v, f.opus.tags[i]); i = i + 1i64; }
+    }
+    pass move(v);
+};
+// The whole file as the mixer wants it: two channels at another rate. At most `most` samples, each with both.
+pub func:audio_read_all = AudioStatus(AudioFile->:f, fixed uint8[]:b, int64:rate, int64:most, List<int32>->:out) never fails {
+    if (f.status != AudioStatus.Ok) { pass f.status; }
+    ToMix:t = raw to_mix(@f.speakers, f.rate, rate);
+    List<int32>:some = raw list_init::<int32>(8192i64);
+    int64:left = b.len + 16i64;
+    while (left > 0i64) decreases left {
+        drop list_clear(@some);
+        AudioStatus:s = raw audio_read(f, b, @some);
+        if ((s != AudioStatus.Ok) && (s != AudioStatus.Damaged)) { break; }
+        drop add_to_mix(@t, some[0i64...some.count], out);
+        if ((<-out).count > 2i64 * most) { drop list_truncate(out, 2i64 * most); pass AudioStatus.TooLarge; }
+        left = left - 1i64;
+    }
+    drop finish_mix(@t, out);
+    pass AudioStatus.Ok;
+};

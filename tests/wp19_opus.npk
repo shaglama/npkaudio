@@ -1,0 +1,70 @@
+mod:wp19_opus;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/codecs/opus.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// Each case is what happens to one decoder, in order: 0 a packet, 1 something that was lost, 2 the same with the packet behind it, which may have a copy; then two bytes that say how many bytes the packet has, and two with how
+// many samples are missing, in 120. n[0] is 1 when both channels have to be the same. The answer: for each of them a status, what the range decoder proves, and how many samples it gave; then all samples.
+func:word_at = int64(fixed uint8[]:b, int64:at) never fails { pass (b[at] => int64) + (256i64 * (b[at + 1i64] => int64)); };
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    List<int32>:out = raw list_init::<int32>(65536i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:f = b[c.from...c.to];
+        o.n = 0i64;
+        drop list_clear(@out);
+        OpusDecoder:d = raw opus_decoder(c.n[0i64] == 1i64);
+        int64:i = 0i64;
+        int64:events = 0i64;
+        while (i + 5i64 <= f.len) decreases (f.len - i) {
+            int64:n = raw word_at(f, i + 1i64);
+            int64:missing = 120i64 * (raw word_at(f, i + 3i64));
+            int64:before = out.count;
+            int64:status = 0i64;
+            if (f[i] == 1u8) { drop opus_lost(@d, missing, @out); }
+            else {
+                OpusPacket:p = raw opus_packet(f, i + 5i64, i + 5i64 + n, c.n[1i64] == 1i64);
+                status = p.status =>! int64;
+                if (f[i] == 2u8) { drop opus_recover(@d, f, @p, missing, @out); }
+                else { if (!(raw opus_decode(@d, f, @p, @out))) { if (status == 0i64) { status = 100i64; } } }
+            }
+            drop put64(@o, status);
+            drop put64(@o, d.s.proof);
+            drop put64(@o, (out.count - before) / 2i64);
+            events = events + 1i64;
+            i = i + 5i64 + n;
+        }
+        i = 0i64;
+        while (i < out.count) decreases (out.count - i) { drop put32(@o, out[i] => int64); i = i + 1i64; }
+        drop answer(events, out.count / 2i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    }
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) { if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); } exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

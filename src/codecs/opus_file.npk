@@ -1,0 +1,297 @@
+mod:opus_file;
+
+// Opus in an Ogg file (RFC 7845). When it is opened, the heads of all pages are looked at, which takes a moment even for hours of sound: then it is known how long it is, and where each second is.
+use "../contracts/audio_types.npk".*;
+use "./ogg.npk".*;
+use "./opus.npk".{opus_length};
+use "./opus_streams.npk".*;
+
+pub struct:OggPoint = { int64:at; int64:granule; };
+pub struct:OpusLink = {                         // files can be joined by writing one behind the other
+    OpusHead:head;
+    int64:serial;
+    int64:first_page; int64:pages;              // of those with sound
+    int64:start;                                // what the first sample's number would be; above 0 in a part of a longer recording
+    int64:begin; int64:frames;                  // which of the whole file's samples is its first one, and how many it has
+};
+pub struct:OpusFile = {
+    AudioStatus:status;
+    int64:channels;
+    int64:frames;                               // of each channel, at 48 kHz
+    List<uint8>:tags;                           // behind "OpusTags": ogg.npk finds comments in them
+    List<OpusLink>:links; List<OggPoint>:pages;
+    OpusStreams:streams;
+    OggSums:sums;
+    int64:link; int64:page; int64:segment;      // what will be read next
+    bool:entered;                               // whether the page has been looked at
+    bool:pass_over;                             // whether packets that end on it don't count, since we came to hear what follows
+    OggPage:here; int64:data;                   // and where its next packet is
+    int64:number;                               // of the page that should follow
+    List<uint8>:packet; bool:partly;            // a packet of which more is on the next page
+    bool:torn;                                  // whether something was missing
+    int64:now;                                  // the number of the next sample that will be decoded, as its pages count
+    int64:wanted;                               // and of the first one that should be heard
+    List<int32>:sound;
+};
+func:no_head = OpusHead() never fails { uint8[1]:b = [0u8]; pass (raw opus_head(b[0i64...1i64], PrivateForm.OggOrMatroska)); };
+pub func:opus_open = OpusFile(fixed uint8[]:b) never fails {
+    OpusHead:none = raw no_head();
+    OpusFile:f = OpusFile{ status: AudioStatus.NotThis, channels: 1i64, frames: 0i64, tags: raw list_init::<uint8>(256i64), links: raw list_init::<OpusLink>(1i64), pages: raw list_init::<OggPoint>(256i64),
+        streams: raw opus_streams(@none), sums: raw ogg_sums(), link: 0i64, page: 0i64, segment: 0i64, entered: false, pass_over: false, here: raw ogg_page(b, 0i64), data: 0i64, number: 0i64,
+        packet: raw list_init::<uint8>(4096i64), partly: false, torn: false, now: 0i64, wanted: 0i64, sound: raw list_init::<int32>(4096i64) };
+    drop look_through(@f, b);
+    if (f.links.count == 0i64) { pass move(f); }
+    OpusHead:h = f.links[0i64].head;
+    f.status = h.status;
+    if (h.status != AudioStatus.Ok) { drop list_clear(@f.links); pass move(f); }
+    f.channels = h.channels;
+    int64:i = 0i64;
+    while (i < f.links.count) decreases (f.links.count - i) {
+        // Another number of channels would be another file
+        if ((f.links[i].head.status != AudioStatus.Ok) || (f.links[i].head.channels != f.channels)) { break; }
+        drop measure(@f, b, i);
+        f.links[i].begin = f.frames;
+        f.frames = f.frames + f.links[i].frames;
+        i = i + 1i64;
+    }
+    drop list_truncate(@f.links, i);
+    drop opus_go(@f, 0i64);
+    pass move(f);
+};
+func:look_through = NIL(OpusFile->:f, fixed uint8[]:b) never fails {
+    int64:at = 0i64;
+    bool:inside = false;
+    int64:headers = 0i64;                       // packets before the sound: 2
+    while (at < b.len) decreases (b.len - at) {
+        OggPage:p = raw ogg_find(@f.sums, b, at);
+        if (p.status != AudioStatus.Ok) { pass NIL; }
+        at = raw higher64(p.stop, at + 1i64);
+        // Where no page follows, its sizes may be wrong, and others may be inside of what it says
+        if (at < b.len) {
+            OggPage:q = raw ogg_page(b, at);
+            if (q.status == AudioStatus.NotThis) { if (!(raw ogg_page_good(@f.sums, b, @p))) { at = p.at + 1i64; continue; } }
+        }
+        int64:last = f.links.count - 1i64;
+        if (p.first) {
+            // Of streams that begin together the first one with Opus counts
+            bool:fresh = (!inside || (headers >= 2i64));
+            if (fresh && (raw is_opus_head(b[p.body...p.stop]))) {
+                drop list_push(@f.links, OpusLink{ head: raw opus_head(b[p.body...p.stop], PrivateForm.OggOrMatroska), serial: p.serial, first_page: f.pages.count, pages: 0i64, start: 0i64, begin: 0i64, frames: 0i64 });
+                inside = true;
+                headers = 1i64;
+            }
+            continue;
+        }
+        if (!inside) { continue; }
+        if (p.serial != f.links[last].serial) { continue; }
+        if (headers < 2i64) {
+            int64:i = 0i64;
+            int64:k = p.body;
+            while (i < p.segments) decreases (p.segments - i) {
+                int64:n = b[p.table + i] => int64;
+                int64:j = 0i64;
+                if (last == 0i64) { while (j < n) decreases (n - j) { drop list_push(@f.tags, b[k + j]); j = j + 1i64; } }
+                k = k + n;
+                if (n < 255i64) { headers = 2i64; break; }
+                i = i + 1i64;
+            }
+            if ((headers == 2i64) && (last == 0i64)) { drop cut_name(f); }
+            continue;
+        }
+        drop list_push(@f.pages, OggPoint{ at: p.at, granule: p.granule });
+        f.links[last].pages = f.links[last].pages + 1i64;
+    }
+    pass NIL;
+};
+func:cut_name = NIL(OpusFile->:f) never fails {
+    int64:n = f.tags.count;
+    if (n < 8i64) { drop list_clear(@f.tags); pass NIL; }
+    int64:i = 0i64;
+    while (i + 8i64 < n) decreases (n - i) { f.tags[i] = f.tags[i + 8i64]; i = i + 1i64; }
+    drop list_truncate(@f.tags, n - 8i64);
+    pass NIL;
+};
+// How many samples the packets have that end on a page, and how many the one has that goes on behind it. `begun` is how many the one has whose rest stands first; -1 when nobody knows, and it doesn't count.
+struct:OnPage = { int64:sum; int64:begun; };
+func:on_page = OnPage(fixed uint8[]:b, OggPage->:p, int64:begun) never fails {
+    OnPage:q = OnPage{ sum: 0i64, begun: is (p.continued) : begun : -1i64 };
+    int64:k = p.body;
+    bool:starts = !p.continued;
+    int64:i = 0i64;
+    while (i < p.segments) decreases (p.segments - i) {
+        int64:n = b[p.table + i] => int64;
+        if (starts) { q.begun = raw opus_length(b, k, k + n); starts = false; }
+        k = k + n;
+        if (n < 255i64) { q.sum = q.sum + (raw higher64(q.begun, 0i64)); q.begun = -1i64; starts = true; }
+        i = i + 1i64;
+    }
+    pass q;
+};
+func:measure = NIL(OpusFile->:f, fixed uint8[]:b, int64:link) never fails {
+    OpusLink:l = f.links[link];
+    OnPage:q = OnPage{ sum: 0i64, begun: -1i64 };
+    int64:sum = 0i64;
+    int64:i = l.first_page;
+    int64:stop = l.first_page + l.pages;
+    bool:known = false;
+    int64:last = 0i64;
+    while (i < stop) decreases (stop - i) {
+        int64:g = f.pages[i].granule;
+        if (!known) {
+            OggPage:p = raw ogg_page(b, f.pages[i].at);
+            q = raw on_page(b, @p, q.begun);
+            sum = sum + q.sum;
+            // It may say less than its packets have when it is the last page, too, and the sound ends before they do
+            if (g >= 0i64) { known = true; l.start = raw higher64(0i64, g - sum); }
+        }
+        last = raw higher64(last, g);
+        i = i + 1i64;
+    }
+    l.frames = raw higher64(0i64, last - l.start - l.head.delay);
+    f.links[link] = l;
+    pass NIL;
+};
+
+// Goes to a sample: what is read next begins with it. Some sound before it is decoded and thrown away.
+pub func:opus_go = NIL(OpusFile->:f, int64:frame) never fails {
+    if (f.links.count == 0i64) { pass NIL; }
+    int64:k = 0i64;
+    while ((k + 1i64 < f.links.count) && (raw begins_by(f, k + 1i64, frame))) decreases (f.links.count - k) { k = k + 1i64; }
+    OpusLink:l = f.links[k];
+    drop enter_link(f, k);
+    f.wanted = l.start + l.head.delay + (raw between64(frame - l.begin, 0i64, l.frames));
+    int64:from = f.wanted - OPUS_PREROLL;
+    // The last page that is over before that. A packet that begins there and ends on the next one is the first that counts
+    int64:low = l.first_page;
+    int64:high = l.first_page + l.pages;
+    while (low < high) decreases (high - low) {
+        int64:middle = (low + high) >> 1i64;
+        // Pages on which no packet ends don't know what time it is
+        int64:m = middle;
+        while ((m < high) && (raw has_no_time(f, m))) decreases (high - m) { m = m + 1i64; }
+        if (m >= high) { high = middle; continue; }
+        if ((raw time_at(f, m)) <= from) { low = m + 1i64; } else { high = middle; }
+    }
+    int64:at = low - 1i64;
+    while ((at >= l.first_page) && (raw has_no_time(f, at))) decreases (at + 1i64) { at = at - 1i64; }
+    if (at >= l.first_page) { if ((raw time_at(f, at)) > l.start) { f.page = at; f.now = raw time_at(f, at); f.pass_over = true; } }
+    pass NIL;
+};
+func:begins_by = bool(OpusFile->:f, int64:link, int64:frame) never fails { pass f.links[link].begin <= frame; };
+func:has_no_time = bool(OpusFile->:f, int64:page) never fails { pass f.pages[page].granule < 0i64; };
+func:time_at = int64(OpusFile->:f, int64:page) never fails { pass f.pages[page].granule; };
+func:enter_link = NIL(OpusFile->:f, int64:link) never fails {
+    OpusLink:l = f.links[link];
+    f.streams = raw opus_streams(@l.head);
+    f.link = link;
+    f.page = l.first_page;
+    f.entered = false;
+    f.pass_over = false;
+    f.partly = false;
+    f.torn = false;
+    drop list_clear(@f.packet);
+    f.now = l.start;
+    f.wanted = l.start + l.head.delay;
+    pass NIL;
+};
+// Which sample comes next
+pub func:opus_tell = int64(OpusFile->:f) never fails {
+    if (f.link >= f.links.count) { pass f.frames; }
+    OpusLink:l = f.links[f.link];
+    pass l.begin + (raw between64((raw higher64(f.now, f.wanted)) - l.start - l.head.delay, 0i64, l.frames));
+};
+
+// The next packet's samples, behind those in `out`; there may be none, when they are only needed for what follows. End when there are no more.
+pub func:opus_read = AudioStatus(OpusFile->:f, fixed uint8[]:b, List<int32>->:out) never fails {
+    while (f.link < f.links.count) decreases (f.links.count - f.link) {
+        OpusLink:l = f.links[f.link];
+        int64:stop = l.first_page + l.pages;
+        while (f.page < stop) decreases (stop - f.page) {
+            if (!f.entered) { drop enter_page(f, b, @l, out); }
+            if (f.pass_over) { drop leave_out(f, b); }
+            else if (raw next_packet(f, b)) { drop hear(f, @l, out); pass AudioStatus.Ok; }
+            f.page = f.page + 1i64;
+            f.entered = false;
+            f.pass_over = false;
+        }
+        // When something was missing before the last page, it isn't known how much: there may be some left
+        int64:left = l.start + l.head.delay + l.frames - f.now;
+        if ((left > 0i64) && (left < MOST_MISSING)) { discard(raw make_up(f, @l, left + 119i64, out)); pass AudioStatus.Ok; }
+        if (f.link + 1i64 >= f.links.count) { f.link = f.links.count; pass AudioStatus.End; }
+        drop enter_link(f, f.link + 1i64);
+    }
+    pass AudioStatus.End;
+};
+// As much as half a minute is made up where pages are missing: after a moment it is silence. More than that is a number that is wrong, or a hole that nobody wants to wait for
+fixed int64:MOST_MISSING = 1440000i64;
+func:make_up = int64(OpusFile->:f, OpusLink->:l, int64:missing, List<int32>->:out) never fails {
+    int64:n = raw lower64(missing - (missing % 120i64), 5760i64);
+    drop list_clear(@f.sound);
+    drop opus_streams_lost(@f.streams, n, @f.sound);
+    drop keep(f, l, n, out);
+    pass n;
+};
+func:enter_page = NIL(OpusFile->:f, fixed uint8[]:b, OpusLink->:l, List<int32>->:out) never fails {
+    f.here = raw ogg_page(b, f.pages[f.page].at);
+    f.entered = true;
+    f.segment = 0i64;
+    f.data = f.here.body;
+    bool:good = raw ogg_page_good(@f.sums, b, @f.here);
+    bool:expected = ((f.page == l.first_page) || f.pass_over || (f.here.number == f.number));
+    f.number = (f.here.number + 1i64) & 4294967295i64;
+    if (!good) { f.here.segments = 0i64; f.torn = true; f.partly = false; drop list_clear(@f.packet); pass NIL; }
+    if (!expected) { f.torn = true; }
+    if (f.torn || !f.here.continued) { f.partly = false; drop list_clear(@f.packet); }
+    if (f.here.continued && !f.partly) {
+        // The rest of something that we haven't got the beginning of
+        while (f.segment < f.here.segments) decreases (f.here.segments - f.segment) {
+            int64:n = b[f.here.table + f.segment] => int64;
+            f.data = f.data + n;
+            f.segment = f.segment + 1i64;
+            if (n < 255i64) { break; }
+        }
+    }
+    if (f.torn && !f.pass_over && (f.here.granule >= 0i64)) {
+        // How much is missing is known from the time
+        OnPage:q = raw on_page(b, @f.here, -1i64);
+        int64:missing = f.here.granule - q.sum - f.now;
+        f.torn = false;
+        if (missing > MOST_MISSING) { f.now = f.now + missing; }
+        else { while (missing >= 120i64) decreases missing { missing = missing - (raw make_up(f, l, missing, out)); } }
+    }
+    pass NIL;
+};
+// All packets that end on this page; what goes on behind it is kept
+func:leave_out = NIL(OpusFile->:f, fixed uint8[]:b) never fails { while (f.segment < f.here.segments) decreases (f.here.segments - f.segment) { discard(raw next_packet(f, b)); } pass NIL; };
+// Takes the next packet of the page together; false when none ends here any more
+func:next_packet = bool(OpusFile->:f, fixed uint8[]:b) never fails {
+    if (!f.partly) { drop list_clear(@f.packet); }
+    while (f.segment < f.here.segments) decreases (f.here.segments - f.segment) {
+        int64:n = b[f.here.table + f.segment] => int64;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop list_push(@f.packet, b[f.data + i]); i = i + 1i64; }
+        f.data = f.data + n;
+        f.segment = f.segment + 1i64;
+        f.partly = (n == 255i64);
+        if (!f.partly) { pass true; }
+    }
+    pass false;
+};
+func:hear = NIL(OpusFile->:f, OpusLink->:l, List<int32>->:out) never fails {
+    drop list_clear(@f.sound);
+    int64:n = f.packet.count;
+    AudioStatus:s = raw opus_streams_decode(@f.streams, f.packet[0i64...n], 0i64, n, @f.sound);
+    // For one that can't be read there is something like what it would have been
+    if (f.sound.count == 0i64) { drop opus_streams_lost(@f.streams, 0i64, @f.sound); }
+    drop keep(f, l, f.sound.count / l.head.channels, out);
+    pass NIL;
+};
+func:keep = NIL(OpusFile->:f, OpusLink->:l, int64:n, List<int32>->:out) never fails {
+    int64:from = raw higher64(f.now, f.wanted);
+    int64:to = raw lower64(f.now + n, l.start + l.head.delay + l.frames);
+    int64:i = (from - f.now) * l.head.channels;
+    int64:stop = raw lower64((to - f.now) * l.head.channels, f.sound.count);
+    while (i < stop) decreases (stop - i) { drop list_push(out, f.sound[i]); i = i + 1i64; }
+    f.now = f.now + n;
+    pass NIL;
+};

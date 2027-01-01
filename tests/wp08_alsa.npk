@@ -1,0 +1,182 @@
+mod:wp08_alsa;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/contracts/shared.npk".*;
+use "../src/backends/pcm_io.npk".*;
+use "../src/backends/linux_alsa_pcm.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// A sound card that exists only here, and answers as the kernel would. It can what the case says, has as much time as the test wants, and takes the samples that reach it to the answer.
+struct:Card = {
+    int64:formats;                              // a bit for each of the kernel's numbers below 64
+    int64:channels_low; int64:channels_high; int64[4]:rates; int64:period_low; int64:period_high; int64:period_step; int64:buffer_high;
+    int64:format; int64:channels; int64:rate; int64:period; int64:depth;       // what was agreed on
+    int64:filled; int64:state;                  // samples that wait; SNDRV_PCM_STATE_*
+    int64:trouble; int64:calls;                 // an underrun or something worse after so many writes
+    int64:what;
+    bool:busy;
+    Shared:heard; int64:heard_bytes;
+    int64:starts; int64:threshold;
+};
+func:mask_at = int64(Shared:d, int64:at) never fails { pass raw get_at(d, at, 8i64); };
+func:clip = NIL(Shared:d, int64:at, int64:low, int64:high) never fails {
+    int64:l = raw higher64(raw get_at(d, at, 4i64), low);
+    int64:h = raw lower64(raw get_at(d, at + 4i64, 4i64), high);
+    drop put_at(d, at, 4i64, l);
+    drop put_at(d, at + 4i64, 4i64, h);
+    pass NIL;
+};
+func:bad = bool(Shared:d, int64:at) never fails { pass (raw get_at(d, at, 4i64)) > (raw get_at(d, at + 4i64, 4i64)); };
+impl:Card:PcmIo = {
+    func:ioctl = int64(Card->:self, int64:request, int64:address) never fails {
+        Shared:d = Shared{ address: address, count: 1024i64 };
+        pick (request) {
+            (3261088016i64, 3261088017i64) {
+                // Only interleaved writes
+                int64:access = (raw get_at(d, 4i64, 4i64)) & 8i64;
+                drop put_at(d, 4i64, 4i64, access);
+                int64:formats = (raw mask_at(d, 36i64)) & self.formats;
+                drop put_at(d, 36i64, 8i64, formats);
+                drop clip(d, 284i64, self.channels_low, self.channels_high);
+                // The rates between the least and the most that it has
+                int64:low = 1000000i64;
+                int64:high = 0i64;
+                int64:i = 0i64;
+                while (i < 4i64) decreases (4i64 - i) {
+                    int64:r = self.rates[i];
+                    if ((r >= (raw get_at(d, 296i64, 4i64))) && (r <= (raw get_at(d, 300i64, 4i64))) && (r > 0i64)) { low = raw lower64(low, r); high = raw higher64(high, r); }
+                    i = i + 1i64;
+                }
+                drop put_at(d, 296i64, 4i64, low);
+                drop put_at(d, 300i64, 4i64, high);
+                drop clip(d, 320i64, self.period_low, self.period_high);
+                // To whole steps
+                int64:least = raw get_at(d, 320i64, 4i64);
+                drop put_at(d, 320i64, 4i64, ((least + self.period_step - 1i64) / self.period_step) * self.period_step);
+                int64:most = raw get_at(d, 324i64, 4i64);
+                drop put_at(d, 324i64, 4i64, (most / self.period_step) * self.period_step);
+                drop clip(d, 368i64, 2i64 * (raw get_at(d, 320i64, 4i64)), self.buffer_high);
+                if ((access == 0i64) || (formats == 0i64) || (raw bad(d, 284i64)) || (raw bad(d, 296i64)) || (raw bad(d, 320i64)) || (raw bad(d, 368i64))) { pass PCM_REFUSED; }
+                if (request == 3261088017i64) {
+                    i = 0i64;
+                    while ((i < 64i64) && (((formats >> i) & 1i64) == 0i64)) decreases (64i64 - i) { i = i + 1i64; }
+                    self.format = i;
+                    self.channels = raw get_at(d, 284i64, 4i64);
+                    self.rate = raw get_at(d, 296i64, 4i64);
+                    self.period = raw get_at(d, 320i64, 4i64);
+                    self.depth = raw get_at(d, 368i64, 4i64);
+                    self.state = 1i64;
+                }
+                pass 0i64;
+            },
+            (3230155027i64) { self.threshold = raw get_at(d, 32i64, 8i64); pass 0i64; },
+            (16704i64) { self.filled = 0i64; self.state = 2i64; pass 0i64; },
+            (16707i64) { self.filled = 0i64; self.state = 1i64; pass 0i64; },
+            (16711i64) { if (self.what == 3i64) { pass PCM_REFUSED; } self.calls = self.calls + 1i64; if ((self.calls & 1i64) == 1i64) { pass PCM_LATER; } self.state = 3i64; pass 0i64; },
+            (2157461792i64) { if (self.state == 8i64) { pass PCM_REFUSED; } drop put_at(d, 0i64, 4i64, self.state); pass 0i64; },
+            (2148024609i64) { drop put_at(d, 0i64, 8i64, self.filled); pass 0i64; },
+            (1075331408i64) {
+                if (self.trouble > 0i64) { self.trouble = self.trouble - 1i64; if (self.trouble == 0i64) { self.state = is (self.what == 1i64) : 4i64 : (is (self.what == 4i64) : 8i64 : 7i64); if (self.what == 1i64) { self.filled = 0i64; } } }
+                if ((self.state == 4i64) || (self.state == 7i64) || (self.state == 8i64)) { pass PCM_REFUSED; }
+                int64:n = raw lower64(raw get_at(d, 16i64, 8i64), self.depth - self.filled);
+                if (n <= 0i64) { pass PCM_LATER; }
+                // Sometimes only some of it
+                if ((n > 3i64) && ((self.calls & 3i64) == 3i64)) { n = n / 2i64; }
+                self.calls = self.calls + 1i64;
+                int64:size = self.channels * (is (self.format == 2i64) : 2i64 : (is (self.format == 32i64) : 3i64 : 4i64));
+                Shared:from = Shared{ address: raw get_at(d, 8i64, 8i64), count: 65536i64 };
+                int64:i = 0i64;
+                while (i < n * size) decreases ((n * size) - i) { drop put_at(self.heard, self.heard_bytes, 1i64, raw get_at(from, i, 1i64)); self.heard_bytes = self.heard_bytes + 1i64; i = i + 1i64; }
+                self.filled = self.filled + n;
+                if ((self.state == 2i64) && (self.filled >= self.threshold)) { self.state = 3i64; self.starts = self.starts + 1i64; }
+                drop put_at(d, 0i64, 8i64, n);
+                pass 0i64;
+            },
+            (*) { pass PCM_REFUSED; }
+        }
+        pass PCM_REFUSED;
+    };
+    func:await_room = int64(Card->:self, int64:_~ns) never fails {
+        // A period is over
+        if (self.state == 3i64) { self.filled = raw higher64(0i64, self.filled - self.period); }
+        pass 1i64;
+    };
+    func:hang_up = NIL(Card->:self) never fails { self.state = 0i64; pass NIL; };
+};
+// Each case: what the card can as 16 numbers of 8 bytes, and then samples of the mix as words. n[0] is the rate of the mix, n[1] how many samples a quantum has, n[2] how many quanta wait. The answer: whether it can be used, how
+// often nothing was there, whether the device is gone, and how many samples were still on their way at the end; then format, channels, rate, period and buffer, and what the card heard.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:f = b[c.from...c.to];
+        o.n = 0i64;
+        int64[16]:w = [];
+        int64:i = 0i64;
+        while (i < 16i64) decreases (16i64 - i) { w[i] = raw get64(f, 8i64 * i); i = i + 1i64; }
+        Card:card = Card{ formats: w[0i64], channels_low: w[1i64], channels_high: w[2i64], rates: [w[3i64], w[4i64], w[5i64], w[6i64]], period_low: w[7i64], period_high: w[8i64], period_step: w[9i64], buffer_high: w[10i64],
+            format: 0i64, channels: 0i64, rate: 0i64, period: 0i64, depth: 0i64, filled: 0i64, state: 0i64, trouble: w[11i64], calls: 0i64, what: w[12i64], busy: false, heard: raw share(1048576i64), heard_bytes: 0i64, starts: 0i64, threshold: 0i64 };
+        AlsaOut<Card>:a = raw alsa_out::<Card>(move(card), c.n[0i64], c.n[1i64], c.n[2i64]);
+        bool:gone = false;
+        int64:room = a.ready.cap + a.half.cap + a.resampler.past.cap;
+        List<int64>:words = raw zeros(c.n[1i64]);
+        int64:k = 128i64;
+        while (a.good && !gone && (k + (8i64 * c.n[1i64]) <= f.len)) decreases (f.len - k) {
+            i = 0i64;
+            while (i < c.n[1i64]) decreases (c.n[1i64] - i) { words[i] = raw get64(f, k + (8i64 * i)); i = i + 1i64; }
+            k = k + (8i64 * c.n[1i64]);
+            drop alsa_fill(@a, words[0i64...c.n[1i64]]);
+            int64:turns = 0i64;
+            while (turns < 1000i64) decreases (1000i64 - turns) {
+                turns = turns + 1i64;
+                AlsaStep:s = raw alsa_push(@a);
+                if (s == AlsaStep.Empty) { break; }
+                if (s == AlsaStep.Gone) { gone = true; break; }
+                discard(raw a.io.await_room(1000000i64));
+            }
+            if (turns == 1000i64) { gone = true; }
+        }
+        // While it played it has asked for no memory
+        if (a.ready.cap + a.half.cap + a.resampler.past.cap != room) { gone = true; }
+        int64[8]:v = [a.io.format, a.channels, a.rate, a.period, a.depth, a.io.starts, a.sample_bytes, a.io.filled];
+        i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+        i = 0i64;
+        while (i < a.io.heard_bytes) decreases (a.io.heard_bytes - i) { drop put_byte(@o, (raw get_at(a.io.heard, i, 1i64)) =>! uint8); i = i + 1i64; }
+        int64:late = is (a.good && !gone) : raw alsa_waiting(@a) : 0i64;
+        drop answer(is (a.good) : 1i64 : 0i64, a.gaps, is (gone) : 1i64 : 0i64, late, o.bytes[0i64...o.n]);
+        drop unshare(a.io.heard);
+        drop alsa_close(@a);
+    }
+    pass NIL;
+};
+// How many devices this machine has; for the virtual machine
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

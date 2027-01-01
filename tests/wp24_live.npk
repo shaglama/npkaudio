@@ -1,0 +1,123 @@
+mod:wp24_live;
+
+use "../src/api/npkaudio_api.npk".*;
+use "../tools/files.npk".*;
+
+// An application with sound: a tone of 500 Hz as a stream that goes on for some seconds, and a short loud sound in between. Arguments: which way to the loudspeakers (the number of an AudioBackend), where the helper is, for how many
+// milliseconds, and the name of a loudspeaker that is chosen half way, or nothing. A line each 20 ms says what time it is, how long the engine has been heard, which moment of the stream is heard, and the engine's state.
+func:number_in = int64(cstring:t) never fails {
+    string:s = string_from_bytes(t.ptr, t.len);
+    fixed uint8[]:b = string_bytes(s);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { v = (10i64 * v) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+func:put_number = NIL(List<uint8>->:o, int64:v) never fails {
+    uint8[24]:t = [];
+    int64:k = 24i64;
+    int64:n = is (v < 0i64) : -v : v;
+    k = k - 1i64;
+    t[k] = ((n % 10i64) + 48i64) =>! uint8;
+    n = n / 10i64;
+    while (n > 0i64) decreases n { k = k - 1i64; t[k] = ((n % 10i64) + 48i64) =>! uint8; n = n / 10i64; }
+    if (v < 0i64) { k = k - 1i64; t[k] = 45u8; }
+    while (k < 24i64) decreases (24i64 - k) { drop list_push(o, t[k]); k = k + 1i64; }
+    drop list_push(o, 32u8);
+    pass NIL;
+};
+// 480 samples of a tone, from sample `at` on, as floating point
+func:tone = NIL(List<uint8>->:o, int64:at) never fails {
+    drop list_clear(o);
+    int64:i = 0i64;
+    while (i < 480i64) decreases (480i64 - i) {
+        int64:v = raw f32_of_q30((raw sine_q60((((at + i) % 96i64) << 32i64) / 96i64)) >> 32i64);
+        int64:c = 0i64;
+        while (c < 8i64) decreases (8i64 - c) { drop list_push(o, ((v >> (8i64 * (c & 3i64))) & 255i64) =>! uint8); c = c + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+use "../src/codecs/wav.npk".{f32_of_q30};
+use "../src/dsp/fixed_math.npk".{sine_q60};
+use "../src/contracts/shared.npk".{rest};
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 4i64) { exit 0i32; }
+    EngineConfig:c = raw engine_config(string_from_bytes(argv[2i64].ptr, argv[2i64].len), "npktest");
+    c.backend = raw backend_at(raw number_in(argv[1i64]));
+    // Never a real card of the machine that runs this: there is none with this number. Only in a virtual machine is another one named
+    c.card = is (argv.len > 5i64) : raw number_in(argv[5i64]) : 31i64;
+    c.device = is (argv.len > 5i64) : 0i64 : 31i64;
+    int64:ms = raw number_in(argv[3i64]);
+    AudioEngine:e = raw audio_engine(@c);
+    List<uint8>:o = raw list_init::<uint8>(65536i64);
+    {
+        drop audio_mixer(raw audio_shared(@e));
+        drop audio_feeder(raw audio_shared(@e));
+        drop audio_control(raw audio_shared(@e));
+        AudioTrackInfo:t = AudioTrackInfo{ codec: AudioCodec.PcmF32, rate_hz: 48000i64, channels: 2i64, codec_private: buffer_new(0i64), form: PrivateForm.OggOrMatroska, delay_frames: 0i64, preroll_frames: 0i64 };
+        int64:stream = raw stream_open(@e, @t, 0i64);
+        List<int32>:ding = raw earcon(Earcon.Message, 48000i64);
+        int64:sound = raw audio_load(@e, ding[0i64...ding.count]);
+        List<uint8>:p = raw list_init::<uint8>(4096i64);
+        int64:at = 0i64;
+        bool:rung = false;
+        bool:chosen = false;
+        int64:began = mono_now();
+        while (mono_now() - began < 1000000i64 * ms) unbounded {
+            // Always half a second ahead
+            while (at < (((mono_now() - began) / 1000000i64) + 500i64) * 48i64) unbounded {
+                drop tone(@p, at);
+                if ((raw stream_push(@e, stream, NO_TIME, 0i64, p[0i64...p.count])) != StreamPush.Taken) { break; }
+                at = at + 480i64;
+            }
+            int64:since = (mono_now() - began) / 1000000i64;
+            if (!rung && (since > ms / 3i64)) { rung = true; discard(raw audio_play(@e, sound, ONE_Q30, 0i64)); drop audio_ask_outputs(@e); }
+            if (!chosen && (argv.len > 4i64) && (since > ms / 2i64)) { chosen = true; discard(raw audio_choose_output(@e, string_from_bytes(argv[4i64].ptr, argv[4i64].len))); }
+            StreamState:q = raw stream_state(@e, stream);
+            EngineStatus:s = raw audio_status(@e);
+            drop put_number(@o, mono_now() - began);
+            drop put_number(@o, raw audible_us(@e));
+            drop put_number(@o, is (q.audible) : q.time_us : -1i64);
+            drop put_number(@o, s.backend =>! int64);
+            drop put_number(@o, s.latency);
+            drop put_number(@o, s.gaps);
+            drop put_number(@o, s.restarts);
+            drop put_number(@o, s.priority =>! int64);
+            drop put_number(@o, q.gaps);
+            drop list_push(@o, 10u8);
+            drop rest(20000000i64);
+        }
+        List<uint8>:l = raw audio_outputs(@e);
+        int64:i = 0i64;
+        while (i < l.count) decreases (l.count - i) { drop list_push(@o, l[i]); i = i + 1i64; }
+        drop audio_stop(@e);
+    }
+    drop audio_close(@e);
+    discard(raw write_full(STDOUT, o[0i64...o.count]));
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending) { exit 80i32; },
+        (EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError, BadPath) { exit 81i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

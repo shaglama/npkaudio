@@ -1,0 +1,68 @@
+mod:earcons;
+
+// Short sounds that say something: that a build is done or has failed, that something was chosen, that a message came. They are made, not recorded: a few tones that die away, soft enough to be heard all day.
+use "../contracts/audio_types.npk".*;
+use "../dsp/fixed_math.npk".{sine_q60, power_of_two_q30};
+
+#[derive(Copy)]
+pub enum:Earcon = {
+    Done;                                       // two tones that rise
+    Failed;                                     // two that fall, lower
+    Warning;                                    // the same tone twice
+    Message;                                    // one high tone and its fifth
+    Chosen;                                     // a tick
+    Toggled;                                    // a tick that is a little higher
+    Error;                                      // what was typed can't be: a short low tone
+};
+struct:Tone = { int64:start_ms; int64:half_ms; int64:hz; int64:gain; };        // it is half as loud after `half_ms`; Q30
+func:add_tone = NIL(List<int64>->:x, int64:rate, Tone:t) never fails {
+    int64:first = (t.start_ms * rate) / 1000i64;
+    int64:n = (<-x).count;
+    // Parts of a turn with 32 fractional bits
+    int64:step = (t.hz << 32i64) / rate;
+    int64:soft = raw higher64(rate / 400i64, 1i64);                             // 2.5 ms, so that it doesn't click
+    int64:i = first;
+    while (i < n) decreases (n - i) {
+        int64:k = i - first;
+        // 2^(-time / half)
+        int64:loud = raw power_of_two_q30(-(((k * 1000i64) << 32i64) / (rate * t.half_ms)));
+        if (k < soft) { loud = (loud * k) / soft; }
+        // The tone, and a little of its octave and the one above, which make it sound like something that was struck
+        int64:v = (raw sine_q60(k * step)) + ((raw sine_q60(2i64 * k * step)) >> 2i64) + ((raw sine_q60(3i64 * k * step)) >> 4i64);
+        int64:w = ((v >> 30i64) * (loud >> 2i64)) >> 28i64;
+        (<-x)[i] = (<-x)[i] + ((w * (t.gain >> 2i64)) >> 28i64);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Samples with two channels for audio_load. The same numbers on every machine.
+pub func:earcon = List<int32>(Earcon:which, int64:rate) never fails {
+    int64:r = raw between64(rate, 8000i64, 192000i64);
+    int64:ms = 700i64;
+    Tone[3]:t = [Tone{ start_ms: 0i64, half_ms: 90i64, hz: 659i64, gain: 161061273i64 }, Tone{ start_ms: 110i64, half_ms: 110i64, hz: 988i64, gain: 161061273i64 }, Tone{ start_ms: 0i64, half_ms: 50i64, hz: 440i64, gain: 0i64 }];
+    pick (which) {
+        (Earcon.Done) { },
+        (Earcon.Failed) { t[0i64].hz = 392i64; t[1i64].hz = 262i64; t[1i64].start_ms = 140i64; t[1i64].half_ms = 130i64; ms = 900i64; },
+        (Earcon.Warning) { t[0i64].hz = 523i64; t[1i64].hz = 523i64; t[0i64].half_ms = 60i64; t[1i64].half_ms = 80i64; t[1i64].start_ms = 160i64; },
+        (Earcon.Message) { t[0i64].hz = 880i64; t[1i64].hz = 1319i64; t[1i64].start_ms = 60i64; t[1i64].half_ms = 160i64; ms = 900i64; },
+        (Earcon.Chosen) { t[0i64].hz = 1760i64; t[0i64].half_ms = 6i64; t[0i64].gain = 107374182i64; t[1i64].gain = 0i64; ms = 60i64; },
+        (Earcon.Toggled) { t[0i64].hz = 2093i64; t[0i64].half_ms = 8i64; t[0i64].gain = 107374182i64; t[1i64].gain = 0i64; ms = 70i64; },
+        (*) { t[0i64].hz = 196i64; t[0i64].half_ms = 50i64; t[0i64].gain = 214748364i64; t[1i64].gain = 0i64; ms = 350i64; }
+    }
+    List<int64>:x = raw zeros((ms * r) / 1000i64);
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) { if (t[i].gain > 0i64) { drop add_tone(@x, r, t[i]); } i = i + 1i64; }
+    List<int32>:out = raw list_init::<int32>(2i64 * x.count);
+    int64:n = x.count;
+    int64:fade = raw higher64(r / 100i64, 1i64);                                // the last 10 ms
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:v = x[i];
+        if (n - i < fade) { v = (v * (n - i)) / fade; }
+        int32:s = (raw in_q30(v)) =>! int32;
+        drop list_push(@out, s);
+        drop list_push(@out, s);
+        i = i + 1i64;
+    }
+    pass move(out);
+};

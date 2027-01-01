@@ -1,0 +1,200 @@
+mod:vm_cards;
+
+// The only program of a virtual machine that tests/vm_cards.py starts with a real kernel: it mounts what it needs, loads ALSA and two cards without hardware, snd-aloop, whose second device hears what the first one plays, and
+// snd-dummy. It plays on both, by itself and with the whole engine, and turns the machine off. A line of text for everything that is found out goes to the serial port.
+use "../src/api/npkaudio_api.npk".*;
+use "../src/backends/linux_alsa_pcm.npk".*;
+use "../src/backends/pcm_io.npk".*;
+use "../src/contracts/shared.npk".*;
+use "../src/dsp/fixed_math.npk".{sine_q60};
+use "../tools/files.npk".*;
+
+fixed int64:LINE = 2i64;
+func:done = int64(Result<int64>:r) never fails { pass r ?| -1i64; };
+struct:Ended = { uint8[64]:b; };
+func:path_of = Ended(string:s) never fails {
+    Ended:p = Ended{ b: [] };
+    fixed uint8[]:d = string_bytes(s);
+    int64:i = 0i64;
+    while ((i < d.len) && (i < 63i64)) decreases (d.len - i) { p.b[i] = d[i]; i = i + 1i64; }
+    pass p;
+};
+func:open_it = int64(string:s, int64:flags) never fails { Ended:p = raw path_of(s); pass (raw done(sys(257i64, -100i64, p.b[0i64...64i64].ptr, flags, 420i64))); };
+func:mount_it = NIL(string:kind, string:place) never fails {
+    Ended:k = raw path_of(kind);
+    Ended:p = raw path_of(place);
+    discard(raw done(sys(258i64, -100i64, p.b[0i64...64i64].ptr, 493i64)));
+    discard(raw done(sys(165i64, k.b[0i64...64i64].ptr, p.b[0i64...64i64].ptr, k.b[0i64...64i64].ptr, 0i64, 0i64)));
+    pass NIL;
+};
+func:begin_machine = NIL() never fails {
+    drop mount_it("proc", "/proc");
+    drop mount_it("sysfs", "/sys");
+    drop mount_it("devtmpfs", "/dev");
+    int64:line = raw open_it("/dev/ttyS0", 2i64);
+    discard(raw done(sys(33i64, line, 0i64)));
+    discard(raw done(sys(33i64, line, 1i64)));
+    discard(raw done(sys(33i64, line, 2i64)));
+    uint8[1]:none = [];
+    int64:i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        int64:f = raw open_it(`/driver&{i}`, 0i64);
+        if (f >= 0i64) { drop say(LINE, `driver &{raw done(sys(313i64, f, none[0i64...1i64].ptr, 4i64))}`); }
+        i = i + 1i64;
+    }
+    drop rest(500000000i64);
+    pass NIL;
+};
+func:tone_words = NIL(int64[]:w, int64:at) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) {
+        int64:l = (raw sine_q60((((at + i) % 96i64) << 32i64) / 96i64)) >> 32i64;
+        int64:r = (raw sine_q60((((at + i) % 48i64) << 32i64) / 48i64)) >> 33i64;
+        w[i] = raw frame_of(l, r);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Two seconds through the loop: what the other end hears is the same, sample for sample
+func:through_the_loop = NIL() never fails {
+    AlsaOut<SysPcm>:a = raw alsa_out(raw sys_playback(0i64, 0i64), 48000i64, 256i64, 4i64);
+    AlsaOut<SysPcm>:b = raw alsa_out(raw sys_sound(string_bytes("/dev/snd/pcmC0D1c")), 48000i64, 256i64, 4i64);
+    drop say(LINE, `loop &{is (a.good) : 1i64 : 0i64} &{is (b.good) : 1i64 : 0i64} &{a.channels} &{a.rate} &{a.period} &{a.depth} &{a.sample_bytes}`);
+    if (!a.good || !b.good) { pass NIL; }
+    discard(raw b.io.ioctl(16706i64, 0i64));
+    List<int64>:w = raw zeros(256i64);
+    List<int64>:heard = raw list_init::<int64>(100000i64);
+    int64:at = 0i64;
+    int64:turns = 0i64;
+    while ((heard.count < 96000i64) && (turns < 20000i64)) decreases (20000i64 - turns) {
+        turns = turns + 1i64;
+        if ((raw alsa_push(@a)) == AlsaStep.Empty) { drop tone_words(w[0i64...256i64], at); at = at + 256i64; drop alsa_fill(@a, w[0i64...256i64]); continue; }
+        // struct snd_xferi
+        drop put_at(b.desk, 0i64, 8i64, 0i64);
+        drop put_at(b.desk, 8i64, 8i64, b.desk.address + 2048i64);
+        drop put_at(b.desk, 16i64, 8i64, 1024i64);
+        int64:r = raw b.io.ioctl(2149073233i64, b.desk.address);
+        if (r == PCM_REFUSED) { drop say(LINE, "the other end has stopped"); break; }
+        int64:n = is (r >= 0i64) : raw get_at(b.desk, 0i64, 8i64) : 0i64;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop list_push(@heard, raw frame_of((raw left_of(raw get_at(b.desk, 2048i64 + (8i64 * i), 4i64))) >> 1i64, (raw left_of(raw get_at(b.desk, 2052i64 + (8i64 * i), 4i64))) >> 1i64)); i = i + 1i64; }
+        if (n == 0i64) { discard(raw a.io.await_room(5000000i64)); drop rest(1000000i64); }
+    }
+    // Silence first, and then the tone from its beginning on
+    int64:first = 0i64;
+    while (first < heard.count) decreases (heard.count - first) { if (raw is_sound(@heard, first)) { break; } first = first + 1i64; }
+    first = raw higher64(first - 1i64, 0i64);
+    int64:same = 0i64;
+    List<int64>:want = raw zeros(1i64);
+    int64:k = first;
+    while (k < heard.count) decreases (heard.count - k) {
+        drop tone_words(want[0i64...1i64], k - first);
+        if (!(raw is_same(@heard, k, want[0i64]))) { break; }
+        same = same + 1i64;
+        k = k + 1i64;
+    }
+    drop say(LINE, `heard &{heard.count} &{first} &{same} &{a.gaps} &{raw alsa_waiting(@a)}`);
+    drop alsa_close(@a);
+    drop alsa_close(@b);
+    pass NIL;
+};
+func:is_sound = bool(List<int64>->:l, int64:i) never fails { pass (<-l)[i] != 0i64; };
+func:is_same = bool(List<int64>->:l, int64:i, int64:v) never fails { pass (<-l)[i] == v; };
+// A second on the card that only keeps time, with a pause in which it runs dry
+func:on_the_clock = NIL(int64:rate) never fails {
+    AlsaOut<SysPcm>:a = raw alsa_out(raw sys_playback(1i64, 0i64), rate, 256i64, 3i64);
+    List<int64>:w = raw zeros(256i64);
+    int64:began = mono_now();
+    int64:at = 0i64;
+    while (a.good && (at < rate)) decreases (rate - at) {
+        drop tone_words(w[0i64...256i64], at);
+        at = at + 256i64;
+        drop alsa_fill(@a, w[0i64...256i64]);
+        int64:turns = 0i64;
+        while ((turns < 200i64) && ((raw alsa_push(@a)) == AlsaStep.Full)) decreases (200i64 - turns) { discard(raw a.io.await_room(100000000i64)); turns = turns + 1i64; }
+        if ((at > rate / 2i64) && (at <= (rate / 2i64) + 256i64)) { drop rest(200000000i64); }
+    }
+    drop say(LINE, `dummy &{is (a.good) : 1i64 : 0i64} &{a.rate} &{a.channels} &{a.sample_bytes} &{a.gaps} &{(mono_now() - began) / 1000000i64} &{raw alsa_waiting(@a)}`);
+    drop alsa_close(@a);
+    pass NIL;
+};
+
+func:card_is_closed = bool() never fails {
+    int64:f = raw open_it("/proc/asound/card1/pcm0p/sub0/status", 0i64);
+    uint8[8]:b = [];
+    int64:n = raw done(sys(0i64, f, b[0i64...8i64].ptr, 8i64));
+    discard(raw done(sys(3i64, f)));
+    pass (n > 0i64) && (b[0i64] == 99u8);       // "closed"
+};
+async func:main = int32(cstring[]:_~argv) {
+    drop begin_machine();
+    List<SoundDevice>:l = raw sound_devices();
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) {
+        SoundDevice:v = l[i];
+        drop say(LINE, `device &{v.card} &{v.device}`);
+        discard(raw write_full(LINE, v.name[0i64...v.name_len]));
+        drop say(LINE, "");
+        i = i + 1i64;
+    }
+    drop through_the_loop();
+    drop on_the_clock(48000i64);
+    drop on_the_clock(44100i64);
+    EngineConfig:c = raw engine_config("", "vm");
+    c.backend = AudioBackend.Alsa;
+    c.card = 1i64;
+    c.device = 0i64;
+    c.rest_after_ms = 500i64;
+    AudioEngine:e = raw audio_engine(@c);
+    {
+        drop audio_mixer(raw audio_shared(@e));
+        drop audio_feeder(raw audio_shared(@e));
+        drop audio_control(raw audio_shared(@e));
+        List<int32>:ding = raw earcon(Earcon.Done, 48000i64);
+        int64:sound = raw audio_load(@e, ding[0i64...ding.count]);
+        drop rest(300000000i64);
+        int64:voice = raw audio_play(@e, sound, ONE_Q30, 0i64);
+        int64:before = raw audible_us(@e);
+        int64:began = mono_now();
+        drop rest(1000000000i64);
+        EngineStatus:s = raw audio_status(@e);
+        drop say(LINE, `engine &{s.backend =>! int64} &{s.priority =>! int64} &{s.latency} &{s.gaps} &{s.device_rate} &{voice} &{raw audio_voices(@e)} &{(raw audible_us(@e)) - before} &{(mono_now() - began) / 1000i64}`);
+        // Silent for a while now: nobody has the card any more, and the next sound opens it again
+        drop rest(900000000i64);
+        EngineStatus:r = raw audio_status(@e);
+        bool:closed = raw card_is_closed();
+        voice = raw audio_play(@e, sound, ONE_Q30, 0i64);
+        drop rest(200000000i64);
+        s = raw audio_status(@e);
+        drop say(LINE, `rest &{is (r.resting) : 1i64 : 0i64} &{is (closed) : 1i64 : 0i64} &{is (s.resting) : 1i64 : 0i64} &{is (raw card_is_closed()) : 1i64 : 0i64} &{s.backend =>! int64}`);
+        drop audio_stop(@e);
+    }
+    drop audio_close(@e);
+    drop say(LINE, "END");
+    drop rest(300000000i64);
+    discard(raw done(sys(169i64, 4276215469i64, 672274793i64, 1126301404i64, 0i64)));
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending) { exit 80i32; },
+        (EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError, BadPath) { exit 81i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

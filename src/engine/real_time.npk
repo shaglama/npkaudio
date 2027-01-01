@@ -1,0 +1,109 @@
+mod:real_time;
+
+// The thread that feeds the loudspeakers should run as soon as it is woken, whatever else the machine does. Who may do so without asking does it; everybody else asks RealtimeKit, a service of the system that gives this to
+// threads that don't take too much of it. A program in a Flatpak doesn't see that one; the portal of the desktop passes the same calls on.
+use "../../../npkbus/src/transport/address_sasl.npk".*;
+use "../../../npkbus/src/transport/bus_connection.npk".*;
+use "../../../npkbus/src/wire/marshaler.npk".*;
+use "../../../npkbus/src/wire/values.npk".*;
+use "../../../npkbus/src/contracts/types_errors.npk".*;
+use "../contracts/audio_types.npk".*;
+
+fixed int64:SYS_SCHED_SETSCHEDULER = 144i64;
+fixed int64:SYS_PRLIMIT = 302i64;
+fixed int64:SYS_POLL = 7i64;
+fixed int64:SYS_GETPID = 39i64;
+pub fixed int64:SYS_GETTID = 186i64;
+fixed int64:PRIORITY = 10i64;                   // below that of PipeWire's own threads
+fixed int64:FIRST_IN = 1073741825i64;           // SCHED_FIFO | SCHED_RESET_ON_FORK
+struct:Two = { int64:a; int64:b; };
+
+pub func:take_priority = bool(int64:which) never fails {
+    int64:p = PRIORITY;                         // struct sched_param: 4 bytes of it count
+    pass (sys(SYS_SCHED_SETSCHEDULER, which, FIRST_IN, @p) ?| -1i64) == 0i64;
+};
+fixed int64:NO_RULE = -1i64;
+// Both have the same calls and the same numbers
+struct:Service = { string:name; string:path; string:interface; };
+func:service = Service(bool:portal) never fails {
+    if (portal) { pass Service{ name: "org.freedesktop.portal.Desktop", path: "/org/freedesktop/portal/desktop", interface: "org.freedesktop.portal.Realtime" }; }
+    pass Service{ name: "org.freedesktop.RealtimeKit1", path: "/org/freedesktop/RealtimeKit1", interface: "org.freedesktop.RealtimeKit1" };
+};
+// The answer to a call; `good` is false when there is none, or an error
+func:answer_to = BusEvent(BusConnection->:c, MessageHead->:h, FrameEncoder->:b) never fails {
+    Result<CallId>:id = call_async(c, h, b, (mono_now()) + 1000000000i64);
+    if (id.is_error) { pass NO_EVENT; }
+    int64:turns = 200i64;
+    while (turns > 0i64) decreases turns {
+        turns = turns - 1i64;
+        BusEvent:e = raw conn_next_event(c);
+        pick (e.kind) {
+            (BusEventKind.Reply) { if (e.id == id.value.id) { pass e; } },
+            (BusEventKind.CallTimedOut, BusEventKind.CallLost, BusEventKind.Disconnected) { pass NO_EVENT; },
+            (BusEventKind.Nothing) { drop wait_bus(c); },
+            (*) { }
+        }
+    }
+    pass NO_EVENT;
+};
+func:one_call = bool(BusConnection->:c, bool:portal, string:member, int64:which, int32:level, bool:first) never fails {
+    FrameEncoder:b = raw frame_encoder();
+    drop put_uint64(@b, (sys(SYS_GETPID) ?| 0i64) =>! uint64);
+    drop put_uint64(@b, which =>! uint64);
+    if (first) { drop put_uint32(@b, level =>! uint32); } else { drop put_int32(@b, level); }
+    Service:s = raw service(portal);
+    MessageHead:h = raw call_head(s.name, s.path, s.interface, member);
+    BusEvent:e = raw answer_to(c, @h, @b);
+    pass (e.kind == BusEventKind.Reply) && e.good;
+};
+// One of the numbers that it goes by, or `otherwise` when it doesn't say
+func:rule = int64(BusConnection->:c, bool:portal, string:name, int64:otherwise) never fails {
+    FrameEncoder:b = raw frame_encoder();
+    Service:s = raw service(portal);
+    drop put_string(@b, string_bytes(s.interface));
+    drop put_string(@b, string_bytes(name));
+    MessageHead:h = raw call_head(s.name, s.path, "org.freedesktop.DBus.Properties", "Get");
+    BusEvent:e = raw answer_to(c, @h, @b);
+    if ((e.kind != BusEventKind.Reply) || !e.good) { pass otherwise; }
+    fixed uint8[]:all = raw conn_bytes(c);
+    ValueReader:r = e.value;
+    Span:t = raw get_signature(all, @r);
+    if (raw is_text(raw span_of(all, t), "x")) { pass (raw get_int64(all, @r)); }
+    if (raw is_text(raw span_of(all, t), "i")) { pass ((raw get_int32(all, @r)) => int64); }
+    pass otherwise;
+};
+func:wait_bus = NIL(BusConnection->:c) never fails {
+    int64:one = ((raw conn_descriptor(c)) => int64) | (((raw conn_wanted_events(c)) => int64) << 32i64);
+    if ((raw conn_descriptor(c)) < 0i32) { pass NIL; }
+    int64:r = sys(SYS_POLL, @one, 1i64, 20i64) ?| 0i64;
+    int64:came = (one >> 48i64) & 65535i64;
+    if ((r > 0i64) && (came != 0i64)) { drop conn_on_ready(c, (came & ~4i64) != 0i64, (came & 4i64) != 0i64, mono_now()); }
+    drop conn_on_tick(c, mono_now());
+    pass NIL;
+};
+// Ordinary when the service refuses, and nothing at all, -1, when there is none
+func:ask_one = int64(bool:portal, int64:which) never fails {
+    Result<BusConnection>:r = conn_open_any(raw find_bus_address(is (portal) : BusKind.Session : BusKind.System), DEFAULT_BUS_LIMITS, mono_now());
+    if (r.is_error) { pass -1i64; }
+    BusConnection:c = move(r.value);
+    // It wants a program to promise that it never computes longer than 200 ms or so without waiting: the kernel ends it if it does
+    int64:most = raw rule(@c, portal, "RTTimeUSecMax", NO_RULE);
+    if (most <= 0i64) { drop conn_close(@c); pass -1i64; }
+    most = raw between64(most, 1000i64, 200000i64);
+    Two:promise = Two{ a: most, b: most };
+    discard(sys(SYS_PRLIMIT, 0i64, 15i64, @promise, 0i64) ?| 0i64);
+    RealTimeGrant:g = RealTimeGrant.Ordinary;
+    int64:first = raw lower64(raw rule(@c, portal, "MaxRealtimePriority", PRIORITY), PRIORITY);
+    int64:nice = raw higher64(raw rule(@c, portal, "MinNiceLevel", -11i64), -11i64);
+    if ((first > 0i64) && (raw one_call(@c, portal, "MakeThreadRealtimeWithPID", which, first =>! int32, true))) { g = RealTimeGrant.First; }
+    else if ((nice < 0i64) && (raw one_call(@c, portal, "MakeThreadHighPriorityWithPID", which, nice =>! int32, false))) { g = RealTimeGrant.Nicer; }
+    drop conn_close(@c);
+    pass (g =>! int64);
+};
+// Asks for a thread of this program. It takes some seconds at most, and is nothing for the thread itself to do.
+pub func:ask_for_priority = RealTimeGrant(int64:which) never fails {
+    if (raw take_priority(which)) { pass RealTimeGrant.First; }
+    int64:g = raw ask_one(false, which);
+    if (g < 0i64) { g = raw ask_one(true, which); }
+    pass (raw grant_at(g));
+};

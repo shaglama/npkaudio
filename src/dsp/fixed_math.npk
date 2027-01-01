@@ -1,0 +1,93 @@
+mod:fixed_math;
+
+// Functions that whole numbers don't have, in whole numbers: the same on every machine and at every level of optimisation. For tables and settings, not for every sample.
+use "../contracts/audio_types.npk".{ONE_Q30};
+
+pub fixed int64:ONE_Q60 = 1152921504606846976i64;
+fixed int64:PI_Q60 = 3622009729038561421i64;
+fixed int64:LN2_Q60 = 799144290325165979i64;
+
+// a b / 2^60, to the nearest.
+pub func:times_q60 = int64(int64:a, int64:b) pure never fails { pass ((((a => int128) * (b => int128)) + (1i128 << 59i128)) >> 60i128) =>! int64; };
+
+// The sine of a part of a turn with 32 fractional bits, with 60. Within 2^-55.
+pub func:sine_q60 = int64(int64:turn) pure never fails {
+    int64:t = turn & 4294967295i64;
+    int64:quarter = t >> 30i64;
+    int64:r = t & 1073741823i64;
+    // From the nearer end of the quarter, so that the series has to go only to an eighth of a turn
+    bool:from_top = ((quarter & 1i64) == 1i64);
+    bool:late = (r > 536870912i64);
+    int64:x = is (late) : 1073741824i64 - r : r;
+    // 2 pi x, with 60 fractional bits
+    int64:a = ((((x => int128) * (PI_Q60 => int128)) + (1i128 << 30i128)) >> 31i128) =>! int64;
+    int64:v = is (from_top != late) : raw cosine_series(a) : raw sine_series(a);
+    pass (is (quarter >= 2i64) : -v : v);
+};
+pub func:cosine_q60 = int64(int64:turn) pure never fails { pass (raw sine_q60((turn & 4294967295i64) + 1073741824i64)); };
+func:sine_series = int64(int64:x) pure never fails {
+    int64:xx = raw times_q60(x, x);
+    int64:t = ONE_Q60;
+    int64:k = 8i64;
+    while (k > 0i64) decreases k { t = ONE_Q60 - ((raw times_q60(xx, t)) / ((2i64 * k) * ((2i64 * k) + 1i64))); k = k - 1i64; }
+    pass (raw times_q60(x, t));
+};
+func:cosine_series = int64(int64:x) pure never fails {
+    int64:xx = raw times_q60(x, x);
+    int64:t = ONE_Q60;
+    int64:k = 9i64;
+    while (k > 0i64) decreases k { t = ONE_Q60 - ((raw times_q60(xx, t)) / ((2i64 * k) * ((2i64 * k) - 1i64))); k = k - 1i64; }
+    pass t;
+};
+
+// 2^x for x with 32 fractional bits, from -30 up to 30, with 30 fractional bits.
+pub func:power_of_two_q30 = int64(int64:x) pure never fails {
+    int64:v = is (x < -128849018880i64) : -128849018880i64 : (is (x > 128849018880i64) : 128849018880i64 : x);
+    int64:whole = v >> 32i64;
+    int64:rest = v & 4294967295i64;
+    // e^(rest ln 2)
+    int64:a = ((((rest => int128) * (LN2_Q60 => int128)) + (1i128 << 31i128)) >> 32i128) =>! int64;
+    int64:t = ONE_Q60;
+    int64:k = 18i64;
+    while (k > 0i64) decreases k { t = ONE_Q60 + (raw times_q60(a, t) / k); k = k - 1i64; }
+    int64:down = 30i64 - whole;
+    pass (is (down <= 0i64) : t : ((t >> (raw one_less(down))) + 1i64) >> 1i64);
+};
+func:one_less = int64(int64:n) pure never fails { pass (is (n > 0i64) : n - 1i64 : 0i64); };
+// How loud a change of so many decibels is, 10^(dB / 20). Decibels have 16 fractional bits, and the answer 30: 1.0 for 0.
+pub func:gain_of_db = int64(int64:db_q16) pure never fails {
+    int64:d = is (db_q16 < -11796480i64) : -11796480i64 : (is (db_q16 > 11796480i64) : 11796480i64 : db_q16);
+    // log2(10) / 20 = 0.16609640474436812
+    pass (raw power_of_two_q30((((d => int128) * 11968507304229045i128) >> 40i128) =>! int64));
+};
+
+// The root of a number of up to 126 bits, rounded down.
+pub func:root_of = int64(int128:v) pure never fails {
+    if (v <= 0i128) { pass 0i64; }
+    int128:r = 0i128;
+    int128:left = v;
+    int128:bit = 1i128 << 124i128;
+    while ((bit > left) && (bit > 1i128)) decreases bit { bit = bit >> 2i128; }
+    while (bit != 0i128) decreases bit {
+        if (left >= r + bit) { left = left - (r + bit); r = (r >> 1i128) + bit; } else { r = r >> 1i128; }
+        bit = bit >> 2i128;
+    }
+    pass (r =>! int64);
+};
+
+// The modified Bessel function I0 of x, up to 12, both with 40 fractional bits: what a Kaiser window is made of.
+pub func:bessel_i0_q40 = int64(int64:x) pure never fails {
+    int64:most = 13194139533312i64;
+    int128:near = (is (x > most) : most : (is (x < -most) : -most : x)) => int128;
+    int128:half = (near * near) >> 42i128;           // (x / 2)^2
+    int64:term = 1099511627776i64;
+    int64:sum = term;
+    int64:k = 1i64;
+    while ((k < 80i64) && (term > 0i64)) decreases (80i64 - k) {
+        // The product is below 2^63. A division of 64 bits is one instruction, and one of 128 a loop
+        term = ((((term => int128) * half) >> 40i128) =>! int64) / (k * k);
+        sum = sum + term;
+        k = k + 1i64;
+    }
+    pass sum;
+};

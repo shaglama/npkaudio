@@ -1,0 +1,114 @@
+mod:wp23_mixer;
+
+use "../src/api/npkaudio_api.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// Each case is what one engine without threads is told, in order: a number of 8 bytes says what, seven more go with it, then the last one of these says how many bytes follow, filled up to a multiple of 8. n[0] is the rate of the mix, and
+// n[1] its quantum. Numbers of sounds, voices and streams are those of the answers, counted from 0. The answer: for each thing a number, or what it asks for; then all samples.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:f = b[c.from...c.to];
+        o.n = 0i64;
+        EngineConfig:config = raw engine_config("", "test");
+        config.rate = c.n[0i64];
+        config.quantum = c.n[1i64];
+        AudioEngine:e = raw audio_engine(@config);
+        OfflineMixer:m = raw offline_mixer(@e);
+        List<int32>:out = raw list_init::<int32>(65536i64);
+        List<int64>:made = raw list_init::<int64>(64i64);
+        int64:k = 0i64;
+        int64:count = 0i64;
+        while (k + 64i64 <= f.len) decreases (f.len - k) {
+            int64[8]:w = [];
+            int64:i = 0i64;
+            while (i < 8i64) decreases (8i64 - i) { w[i] = raw get64(f, k + (8i64 * i)); i = i + 1i64; }
+            int64:n = w[7i64];
+            fixed uint8[]:v = f[(k + 64i64)...(k + 64i64 + n)];
+            k = k + 64i64 + ((n + 7i64) & ~7i64);
+            int64:r = 0i64;
+            int64:own = is ((w[1i64] >= 0i64) && (w[1i64] < made.count)) : made[w[1i64]] : -1i64;
+            pick (w[0i64]) {
+                (0i64) {
+                    List<int32>:x = raw list_init::<int32>(1024i64);
+                    i = 0i64;
+                    while (i + 4i64 <= n) decreases (n - i) { drop list_push(@x, ((v[i] => int32) | ((v[i + 1i64] => int32) << 8i32) | ((v[i + 2i64] => int32) << 16i32) | (((v[i + 3i64] =>! int8) => int32) << 24i32))); i = i + 4i64; }
+                    r = raw audio_load(@e, x[0i64...x.count]);
+                },
+                (1i64) { r = raw audio_play_as(@e, own, w[2i64], w[3i64], w[4i64], w[5i64]); },
+                (2i64) { r = is (raw audio_stop_voice(@e, own)) : 1i64 : 0i64; },
+                (3i64) { r = is (raw audio_voice_gain(@e, own, w[2i64])) : 1i64 : 0i64; },
+                (4i64) { r = is (raw audio_voice_place(@e, own, w[2i64])) : 1i64 : 0i64; },
+                (5i64) { r = is (raw audio_master_gain(@e, w[2i64])) : 1i64 : 0i64; },
+                (6i64) { r = is (raw audio_mute(@e, w[2i64] != 0i64)) : 1i64 : 0i64; },
+                (7i64) { r = is (raw audio_stop_all(@e)) : 1i64 : 0i64; },
+                (8i64) { drop audio_render(@e, @m, w[2i64], @out); r = out.count / 2i64; },
+                (9i64) { drop audio_unload(@e, own); },
+                (10i64) { r = raw audio_voices(@e); },
+                (11i64) { r = raw audio_load_file(@e, v, 100i64); },
+                (20i64) {
+                    buffer:p = buffer_new(n);
+                    i = 0i64;
+                    while (i < n) decreases (n - i) { p[i] = v[i]; i = i + 1i64; }
+                    AudioCodec:codec = is (w[2i64] == 1i64) : AudioCodec.PcmS16 : (is (w[2i64] == 4i64) : AudioCodec.PcmF32 : (is (w[2i64] == 7i64) : AudioCodec.Flac : (is (w[2i64] == 8i64) : AudioCodec.Opus : (is (w[2i64] == 9i64) : AudioCodec.AacLc : AudioCodec.PcmS32))));
+                    AudioTrackInfo:t = AudioTrackInfo{ codec: codec, rate_hz: w[3i64], channels: w[4i64], codec_private: move(p), form: PrivateForm.OggOrMatroska, delay_frames: w[5i64], preroll_frames: 0i64 };
+                    r = raw stream_open(@e, @t, w[6i64]);
+                },
+                (21i64) { StreamPush:q = raw stream_push(@e, own, w[2i64], w[3i64], v); r = is (q == StreamPush.Taken) : 1i64 : (is (q == StreamPush.Full) : 0i64 : -1i64); },
+                (22i64) { r = is (raw stream_end(@e, own)) : 1i64 : 0i64; },
+                (23i64) { r = is (raw stream_flush(@e, own, w[2i64])) : 1i64 : 0i64; },
+                (24i64) { drop stream_pause(@e, own, w[2i64] != 0i64); },
+                (25i64) { drop stream_gain(@e, own, w[2i64]); },
+                (26i64) { drop stream_close(@e, own); },
+                (27i64) {
+                    StreamState:q = raw stream_state(@e, own);
+                    r = is (q.audible) : q.time_us : -1i64;
+                    drop put64(@o, (is (q.good) : 1i64 : 0i64) | (is (q.over) : 2i64 : 0i64) | ((q.status =>! int64) << 8i64));
+                    drop put64(@o, q.broken);
+                    drop put64(@o, q.gaps);
+                    drop put64(@o, raw audible_us(@e));
+                },
+                (*) { }
+            }
+            drop list_push(@made, r);
+            drop put64(@o, r);
+            count = count + 1i64;
+        }
+        k = o.n;
+        int64:i = 0i64;
+        while (i < out.count) decreases (out.count - i) { drop put32(@o, out[i] => int64); i = i + 1i64; }
+        drop answer(count, k, 0i64, 0i64, o.bytes[0i64...o.n]);
+        drop audio_close(@e);
+    }
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) { if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); } exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending) { exit 80i32; },
+        (EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError, BadPath) { exit 81i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

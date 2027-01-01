@@ -1,0 +1,76 @@
+mod:pipewire_shm_client;
+
+// PipeWire, through a helper: a program of its own that links PipeWire's library (driver/npkpw_drv.c). Both share a ring of samples and a page that says what was heard when; no call and no lock lies between the mixer and the
+// sound card. What the helper writes is believed only as far as it makes sense.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../contracts/audio_types.npk".*;
+use "../contracts/shared.npk".*;
+use "./helper_interface.npk".*;
+
+// The shared region: 64 KiB for calls, then the page and the ring, then room for a list
+fixed int64:SLOTS = 4i64;
+fixed int64:REGION_AT = 384i64;                 // the header of the bridge and four descriptors of 32 bytes
+fixed int64:PAGE_AT = 65536i64;
+pub fixed int64:HELPER_FRAMES = 16384i64;       // of the ring, a power of 2
+fixed int64:PAGE_BYTES = 135168i64;             // 512 words and the ring
+fixed int64:LIST_AT = 200704i64;
+fixed int64:LIST_BYTES = 16384i64;
+fixed int64:ALL_BYTES = 217472i64;
+// Words of the page, which the helper knows by the same numbers
+pub fixed int64:HELPER_MAGIC = 5643093077070721074i64;      // "NPKAUD02"
+pub fixed int64:H_BELL = 24i64;                 // one more, and whoever waits is woken, each time that samples were taken
+pub fixed int64:H_STATE = 32i64;
+pub fixed int64:H_CLOCK = 40i64;                // as engine_memory.npk has it, and behind it how many samples are taken at once
+pub fixed int64:H_GAPS = 48i64;
+fixed int64:PAGE_WORDS = 16896i64;
+pub func:helper_ring = Ring(Shared:page) never fails { pass Ring{ s: page, head: 8i64, tail: 16i64, from: 512i64, size: HELPER_FRAMES }; };
+
+#[derive(Copy)]
+pub enum:HelperState = { Unknown; Connecting; Playing; Paused; Failed; };
+pub func:helper_state = HelperState(Shared:page) never fails {
+    pick (raw get(page, H_STATE)) { (1i64) { pass HelperState.Connecting; }, (2i64) { pass HelperState.Playing; }, (3i64) { pass HelperState.Paused; }, (4i64) { pass HelperState.Failed; }, (*) { pass HelperState.Unknown; } }
+};
+
+pub struct:Helper = { Bridge:bridge; Shared:page; };
+// Where a mapping is, as a number: the kernel tells when it is asked to leave it as it is.
+func:address_of = int64(Bridge->:b) never fails { pass sys(25i64, b.shm.base, b.shm.size, b.shm.size, 0i64) ?| 0i64; };
+
+// Starts the helper and has it open a stream at `rate`. `environment` is what PipeWire's library should find there, NAME=value and a 0, one behind the other; `name` what its mixer should call this program, and `target` the name of a
+// loudspeaker, or empty for the one that is chosen in the settings. Nothing is left running when it fails.
+pub async func:start_helper = Helper(Path:program, List<uint8>->:environment, List<uint8>->:name, List<uint8>->:target, int64:rate) {
+    Bridge:b = relay (await spawn_driver(program, ALL_BYTES, SLOTS, raw npkpw_drv_iface_hash(), raw duration_ns(3000000000i64)));
+    int64:at = raw address_of(@b);
+    if ((at == 0i64) || (b.shm.size != ALL_BYTES)) { drop bridge_reap(@b); fail EDriverSpawn; }
+    Helper:h = Helper{ bridge: move(b), page: Shared{ address: at + REGION_AT + PAGE_AT, count: PAGE_WORDS } };
+    drop clear_block(h.page, 0i64, PAGE_WORDS);
+    drop set(h.page, 1i64, HELPER_FRAMES);
+    drop set(h.page, 2i64, rate);
+    drop set(h.page, 0i64, HELPER_MAGIC);
+    Result<int64>:r = await npkpw_open(@h.bridge, (<-environment)[0i64...(<-environment).count], (<-name)[0i64...(<-name).count], (<-target)[0i64...(<-target).count], PAGE_AT, raw duration_ns(3000000000i64));
+    if (r.is_error) { Error:why = r.err; drop bridge_reap(@h.bridge); fail why; }
+    if (r.value != 0i64) { drop bridge_reap(@h.bridge); fail EDriverError; }
+    pass (move(h));
+};
+// The loudspeakers there are: a line for each, with its name for `target`, a tab, and what people call it.
+pub async func:helper_sinks = List<uint8>(Helper->:h) {
+    int64:n = relay (await npkpw_sinks(@h.bridge, LIST_AT, LIST_BYTES, raw duration_ns(3000000000i64)));
+    List<uint8>:l = raw list_init::<uint8>(256i64);
+    int64:at = h.page.address - PAGE_AT + LIST_AT;
+    Shared:list = Shared{ address: at, count: LIST_BYTES / 8i64 };
+    int64:i = 0i64;
+    while (i < (raw between64(n, 0i64, LIST_BYTES))) decreases (LIST_BYTES - i) { drop list_push(@l, (raw get_at(list, i, 1i64)) =>! uint8); i = i + 1i64; }
+    pass (move(l));
+};
+// Whether PipeWire should ask for samples. While no program wants to play anything, it switches the card off after some seconds.
+pub async func:helper_active = NIL(Helper->:h, bool:active) {
+    int64:r = relay (await npkpw_active(@h.bridge, is (active) : 1i64 : 0i64, raw duration_ns(3000000000i64)));
+    if (r != 0i64) { fail EDriverError; }
+    pass NIL;
+};
+// Nobody may look at the page any more.
+pub async func:end_helper = NIL(Helper->:h, bool:kindly) {
+    if (h.bridge.closed) { pass NIL; }
+    if (kindly) { Result<NIL>:r = await bridge_close(@h.bridge, raw duration_ns(1000000000i64)); if (r.is_error) { } }
+    drop bridge_reap(@h.bridge);
+    pass NIL;
+};

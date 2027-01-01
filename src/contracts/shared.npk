@@ -1,0 +1,115 @@
+mod:shared;
+
+// Memory that two threads look at, or this program and a driver: one block of 64-bit words, each of which is read and written in one piece and in order. A sample of two channels is one word, the left one in its lower half: that is
+// also how hardware wants them. No lock is ever taken, so the thread that feeds the loudspeakers never waits for another.
+//
+// Every access is checked against the size of the block. What a place means is agreed on elsewhere: in a ring only one side writes, and only the other one reads.
+
+#[derive(Copy)]
+pub struct:Shared = { int64:address; int64:count; };
+
+fixed int64:SYS_MMAP = 9i64;
+fixed int64:SYS_MUNMAP = 11i64;
+fixed int64:SYS_MLOCK = 149i64;
+fixed int64:SYS_FUTEX = 202i64;
+
+// With zeros everywhere. `count` is 0 when there is no memory.
+pub func:share = Shared(int64:count) never fails {
+    int64:n = is ((count > 0i64) && (count <= 1073741824i64)) : count : 1i64;
+    int64:a = sys(SYS_MMAP, 0i64, 8i64 * n, 3i64, 34i64, -1i64, 0i64) ?| 0i64;
+    pass Shared{ address: a, count: is (a == 0i64) : 0i64 : n };
+};
+pub func:unshare = NIL(Shared:s) never fails { if (s.count > 0i64) { discard(sys(SYS_MUNMAP, s.address, 8i64 * s.count) ?| 0i64); } pass NIL; };
+// So that the thread that mustn't wait doesn't wait for a page, either. Without the right to do so it stays as it is.
+pub func:keep_in_memory = bool(Shared:s) never fails { pass (sys(SYS_MLOCK, s.address, 8i64 * s.count) ?| -1i64) == 0i64; };
+
+pub func:get = int64(Shared:s, int64:i) never fails {
+    if ((i < 0i64) || (i >= s.count)) { pass 0i64; }
+    pass atomic_from_ptr::<int64>(#wild_ptr<int64>(s.address + (8i64 * i))).load();
+};
+pub func:set = NIL(Shared:s, int64:i, int64:v) never fails {
+    if ((i < 0i64) || (i >= s.count)) { pass NIL; }
+    atomic_from_ptr::<int64>(#wild_ptr<int64>(s.address + (8i64 * i))).store(v);
+    pass NIL;
+};
+pub func:add = int64(Shared:s, int64:i, int64:v) never fails {
+    if ((i < 0i64) || (i >= s.count)) { pass 0i64; }
+    pass atomic_from_ptr::<int64>(#wild_ptr<int64>(s.address + (8i64 * i))).fetch_add(v);
+};
+// Without order: for what a ring's numbers protect
+pub func:peek = int64(Shared:s, int64:i) never fails { pass (is ((i < 0i64) || (i >= s.count)) : 0i64 : <-(#wild_ptr<int64>(s.address + (8i64 * i)))); };
+pub func:poke = NIL(Shared:s, int64:i, int64:v) never fails { if ((i >= 0i64) && (i < s.count)) { <-(#wild_ptr<int64>(s.address + (8i64 * i))) = v; } pass NIL; };
+
+// --- Waiting, for at most `ns`, until the lower half of a word isn't `seen` any more; and telling who waits. Between processes, too
+struct:Span = { int64:seconds; int64:ns; };
+pub func:wait_for_change = NIL(Shared:s, int64:i, int64:seen, int64:ns) never fails {
+    if ((i < 0i64) || (i >= s.count) || (ns <= 0i64)) { pass NIL; }
+    Span:t = Span{ seconds: ns / 1000000000i64, ns: ns % 1000000000i64 };
+    discard(sys(SYS_FUTEX, s.address + (8i64 * i), 0i64, seen & 4294967295i64, @t, 0i64, 0i64) ?| 0i64);
+    pass NIL;
+};
+pub func:tell_change = NIL(Shared:s, int64:i) never fails {
+    if ((i < 0i64) || (i >= s.count)) { pass NIL; }
+    discard(raw add(s, i, 1i64));
+    discard(sys(SYS_FUTEX, s.address + (8i64 * i), 1i64, 1i64, 0i64, 0i64, 0i64) ?| 0i64);
+    pass NIL;
+};
+
+pub func:rest = NIL(int64:ns) never fails { if (ns <= 0i64) { pass NIL; } Span:t = Span{ seconds: ns / 1000000000i64, ns: ns % 1000000000i64 }; discard(sys(35i64, @t, 0i64) ?| 0i64); pass NIL; };
+
+// --- A ring of words: one side puts some in, the other takes them out, and neither waits
+#[derive(Copy)]
+pub struct:Ring = {
+    Shared:s;
+    int64:head; int64:tail;                     // where it stands how many were ever put in, and taken out
+    int64:from; int64:size;                     // where the words are, and how many; a power of two
+};
+pub struct:RingState = { int64:filled; int64:free; int64:head; int64:tail; };
+// The other side may be a driver that has gone mad: numbers that can't be mean that there is nothing, and no room
+pub func:ring_state = RingState(Ring->:r) never fails {
+    RingState:q = RingState{ filled: 0i64, free: 0i64, head: raw get(r.s, r.head), tail: raw get(r.s, r.tail) };
+    if ((q.tail < 0i64) || (q.head < q.tail) || (q.head - q.tail > r.size)) { pass q; }
+    q.filled = q.head - q.tail;
+    q.free = r.size - q.filled;
+    pass q;
+};
+pub func:ring_at = int64(Ring->:r, int64:n) never fails { pass r.from + (n & (r.size - 1i64)); };
+// Puts all of them in, or none.
+pub func:ring_put = bool(Ring->:r, fixed int64[]:w) never fails {
+    RingState:q = raw ring_state(r);
+    if (q.free < w.len) { pass false; }
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop poke(r.s, raw ring_at(r, q.head + i), w[i]); i = i + 1i64; }
+    drop set(r.s, r.head, q.head + w.len);
+    pass true;
+};
+// Takes as many as there are, and as `w` has room for.
+pub func:ring_take = int64(Ring->:r, int64[]:w) never fails {
+    RingState:q = raw ring_state(r);
+    int64:n = is (q.filled < w.len) : q.filled : w.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { w[i] = raw peek(r.s, raw ring_at(r, q.tail + i)); i = i + 1i64; }
+    if (n > 0i64) { drop set(r.s, r.tail, q.tail + n); }
+    pass n;
+};
+
+// Two samples in one word, and back
+pub func:frame_of = int64(int64:left, int64:right) pure never fails { pass (left & 4294967295i64) | (right << 32i64); };
+pub func:left_of = int64(int64:w) pure never fails { pass (w << 32i64) >> 32i64; };
+pub func:right_of = int64(int64:w) pure never fails { pass w >> 32i64; };
+
+// --- Structures for the kernel: numbers of 1 to 8 bytes at any byte of a block, the lowest first
+pub func:put_at = NIL(Shared:s, int64:at, int64:size, int64:v) never fails {
+    if ((at < 0i64) || (size < 1i64) || (size > 8i64) || (at > (8i64 * s.count) - size)) { pass NIL; }
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) { <-(#wild_ptr<uint8>(s.address + at + i)) = ((v >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    pass NIL;
+};
+pub func:get_at = int64(Shared:s, int64:at, int64:size) never fails {
+    if ((at < 0i64) || (size < 1i64) || (size > 8i64) || (at > (8i64 * s.count) - size)) { pass 0i64; }
+    uint64:v = 0u64;
+    int64:i = size;
+    while (i > 0i64) decreases i { i = i - 1i64; v = (v << 8u64) | ((<-(#wild_ptr<uint8>(s.address + at + i))) => uint64); }
+    pass (v =>! int64);
+};
+pub func:clear_block = NIL(Shared:s, int64:from, int64:words) never fails { int64:i = 0i64; while (i < words) decreases (words - i) { drop poke(s, from + i, 0i64); i = i + 1i64; } pass NIL; };

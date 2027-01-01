@@ -1,0 +1,77 @@
+# Every gate of scripts/ci.sh on GitHub-hosted runners, in four parts.
+# Tools and the other libraries come from .github/ci/pins.env, and recordings and conformance vectors from tests/assets.lock; all are checked by sha256, and nothing here uses a secret. NIKOS is not available on hosted runners, so its proofs are left out there (NPKAUDIO_ALLOW_NO_NIKOS=1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    defaults:
+      run:
+        working-directory: npkaudio
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: npkaudio
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "npkbus=$NPKBUS_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Nitpick beside it (its library and the driver SDK)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alternative-intelligence-cp/nitpick
+          ref: ${{ steps.pins.outputs.npkc }}
+          path: nitpick
+          persist-credentials: false
+
+      - name: Check out npkbus beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkbus
+          ref: ${{ steps.pins.outputs.npkbus }}
+          path: npkbus
+          persist-credentials: false
+
+      - name: Tool cache (keyed by compiler commit and CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/npkaudio-tools
+          key: npkaudio-tools-ubuntu-26.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkaudio/.github/ci/**') }}
+
+      - name: Cache of recordings
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/npkaudio/assets
+          key: npkaudio-assets-${{ hashFiles('npkaudio/tests/assets.lock') }}
+
+      - name: Set up pinned tools and assets
+        run: bash .github/ci/setup-tools.sh "$HOME/npkaudio-tools"
+
+      - name: Run gates
+        run: |
+          source "$HOME/npkaudio-tools/env.sh"
+          bash scripts/ci.sh --part ${{ matrix.part }}

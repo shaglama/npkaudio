@@ -1,0 +1,96 @@
+mod:wp26_proofs;
+
+// What NIKOS proves, for any bytes and any numbers: that no memory outside of what there is is read or written, that nothing is divided by zero, and that no number without a sign wraps around where it mustn't.
+use "../src/contracts/audio_types.npk".*;
+use "../src/codecs/ogg.npk".*;
+use "../src/codecs/opus.npk".*;
+use "../src/codecs/opus_range.npk".*;
+use "../src/codecs/opus_bands.npk".*;
+use "../src/codecs/opus_streams.npk".*;
+use "../src/codecs/flac.npk".*;
+use "../src/codecs/md5.npk".*;
+use "../src/dsp/channels.npk".*;
+use "../src/engine/engine_memory.npk".*;
+use "./veil.npk".*;
+
+pub func:proof_packet = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    OpusPacket:p = raw opus_packet(b[0i64...64i64], raw veil_any(0i64), raw veil_any(64i64), (raw veil_int(0i64, 0i64, 1i64)) == 1i64);
+    int64:n = raw opus_length(b[0i64...64i64], raw veil_any(0i64), raw veil_any(64i64));
+    if ((p.frames == 48i64) && (p.at[48i64] == 64i64) && (n == 5760i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_head = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    OpusHead:h = raw opus_head(b[0i64...(raw veil_int(64i64, 0i64, 64i64))], is ((raw veil_int(0i64, 0i64, 1i64)) == 1i64) : PrivateForm.Mp4 : PrivateForm.OggOrMatroska);
+    Speakers:s = raw usual_speakers(raw veil_any(2i64), ChannelOrder.Vorbis);
+    Speakers:m = raw masked_speakers(raw veil_any(6i64), raw veil_any(63i64));
+    if ((h.channels == 77i64) && (s.count == 9i64) && (m.count == 9i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_page = int32() never fails {
+    uint8[96]:b = [];
+    drop veil_bytes(b[0i64...96i64]);
+    OggPage:p = raw ogg_page(b[0i64...96i64], raw veil_any(0i64));
+    uint8[5]:name = [84u8, 73u8, 84u8, 76u8, 69u8];
+    CommentAt:c = raw find_comment(b[0i64...96i64], name[0i64...5i64], raw veil_any(0i64));
+    if ((p.segments == 300i64) && (c.from == 500i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_range = int32() never fails {
+    uint8[48]:b = [];
+    drop veil_bytes(b[0i64...48i64]);
+    RangeReader:r = raw range_reader(b[0i64...48i64], raw veil_any(0i64), raw veil_any(48i64));
+    int16[3]:t = [128i16, 64i16, 0i16];
+    int64:v = raw symbol(b[0i64...48i64], @r, t[0i64...3i64]);
+    if (raw rare_bit(b[0i64...48i64], @r, 3i64)) { v = v + 1i64; }
+    v = v + (raw bits_spent(@r)) + (raw eighths_spent(@r));
+    if (v == 123456i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_sizes = int32() never fails {
+    int64[32]:x = [];
+    int64:i = 0i64;
+    while (i < 32i64) decreases (32i64 - i) { x[i] = raw veil_int(5i64, -1000i64, 1000i64); i = i + 1i64; }
+    drop set_size(x[0i64...32i64], ONE_VALUE);
+    int64:p = raw part_of_power(raw veil_any(3i64));
+    if ((x[3i64] == 7i64) && (p == 9i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_sums = int32() never fails {
+    uint8[80]:b = [];
+    drop veil_bytes(b[0i64...80i64]);
+    int64:a = raw crc8(b[0i64...80i64], raw veil_any(0i64), raw veil_any(80i64));
+    int64:c = raw crc16(b[0i64...80i64], raw veil_any(0i64), raw veil_any(80i64));
+    if ((a == 300i64) && (c == 70000i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_clock = int32() never fails {
+    ClockPage:c = ClockPage{ ns: raw veil_any(1i64), written: raw veil_int(5i64, 0i64, 100i64), waiting: raw veil_int(5i64, 0i64, 100i64), rate: raw veil_int(48i64, 0i64, 192i64) };
+    int64:h = raw heard_at(@c, raw veil_int(5i64, 0i64, 1000i64));
+    if (h == 777i64) { pass 1i32; }
+    pass 0i32;
+};
+func:main = int32(cstring[]:_~argv) { exit (raw proof_packet()) + (raw proof_head()) + (raw proof_page()) + (raw proof_range()) + (raw proof_sizes()) + (raw proof_sums()) + (raw proof_clock()); };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

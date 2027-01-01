@@ -1,0 +1,726 @@
+mod:audio_engine;
+
+// Sound for an application: short sounds that are played, and streams that it brings in packets. Three threads belong to it, which the application starts itself, for in Nitpick no thread lives longer than the block that started it:
+//
+//     AudioEngine:e = raw audio_engine(@config);
+//     {
+//         drop audio_mixer(raw audio_shared(@e));         // mixes, and brings it to the loudspeakers: never late
+//         drop audio_feeder(raw audio_shared(@e));        // decodes ahead
+//         drop audio_control(raw audio_shared(@e));       // finds PipeWire, and another way when that fails
+//         ... everything else the application does ...
+//         drop audio_stop(@e);
+//     }
+//
+// None of its calls waits, and none of them fails: what can't be played is silent, and says so.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../contracts/audio_types.npk".*;
+use "../contracts/shared.npk".*;
+use "../dsp/filters.npk".{MOST_GAIN};
+use "../dsp/limiter.npk".{LIMITER_DELAY};
+use "../backends/pcm_io.npk".*;
+use "../backends/linux_alsa_pcm.npk".*;
+use "../backends/pipewire_shm_client.npk".*;
+use "./engine_memory.npk".*;
+use "./mixer.npk".*;
+use "./feeder.npk".*;
+use "./real_time.npk".*;
+use "./audio_file.npk".*;
+use "./to_mix.npk".*;
+use "../dsp/channels.npk".*;
+
+fixed Duration:END_IN = Duration{ ns: 8000000000i64 };      // longer than any of them waits for anything
+
+pub struct:EngineConfig = {
+    int64:rate;                                 // of the mix
+    int64:quantum;                              // samples that are mixed at once: 32 to 1024
+    int64:depth;                                // how many of these wait for the loudspeaker: 2 to 16
+    int64:rest_after_ms;                        // when nothing has played for so long, the loudspeakers may switch themselves off until something does; 0 for never
+    AudioBackend:backend;
+    int64:card; int64:device;                   // for the hardware itself; -1 for the first that works
+    string:helper;                              // where the program npkpw_drv is
+    string:name;                                // what a mixer for the whole desktop calls this application
+};
+pub func:engine_config = EngineConfig(string:helper, string:name) never fails {
+    pass EngineConfig{ rate: 48000i64, quantum: 256i64, depth: 2i64, rest_after_ms: 5000i64, backend: AudioBackend.Auto, card: -1i64, device: -1i64, helper: string_concat("", helper), name: string_concat("", name) };
+};
+struct:Sound = { Shared:words; int64:playing; bool:leaving; bool:used; };
+struct:Started = { int64:number; int64:sound; };
+pub struct:AudioEngine = {
+    Shared:s;
+    int64:rate;
+    List<Sound>:sounds;
+    List<Started>:started;                      // voices that the mixer hasn't said are over
+    int64:number;                               // of the last voice
+    int64[4]:streams;                           // which stream has each place, 0 for none
+    int64:last_stream;
+    int64:latest;                               // the latest time that audible_us has said
+};
+
+fixed string[11]:FROM_HERE = ["XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE", "PIPEWIRE_NODE", "PIPEWIRE_LATENCY", "PIPEWIRE_CONFIG_DIR", "PIPEWIRE_CONFIG_NAME", "PIPEWIRE_DEBUG", "HOME", "XDG_CONFIG_HOME", "DBUS_SYSTEM_BUS_ADDRESS"];
+func:is_named = bool(fixed uint8[]:b, fixed uint8[]:name) never fails {
+    if (b.len <= name.len) { pass false; }
+    if (b[name.len] != 61u8) { pass false; }
+    int64:j = 0i64;
+    while (j < name.len) decreases (name.len - j) { if (b[j] != name[j]) { pass false; } j = j + 1i64; }
+    pass true;
+};
+func:add_bytes = NIL(List<uint8>->:l, fixed uint8[]:b) never fails { int64:i = 0i64; while (i < b.len) decreases (b.len - i) { drop list_push(l, b[i]); i = i + 1i64; } pass NIL; };
+// What PipeWire's library looks for in the environment: the bridge starts a helper without any
+func:tell_environment = NIL(Shared:s) never fails {
+    cstring[]:all = environ();
+    List<uint8>:l = raw list_init::<uint8>(1024i64);
+    List<uint8>:folder = raw list_init::<uint8>(128i64);
+    List<uint8>:remote = raw list_init::<uint8>(32i64);
+    int64:k = 0i64;
+    while (k < 11i64) decreases (11i64 - k) {
+        fixed uint8[]:name = string_bytes(FROM_HERE[k]);
+        int64:i = 0i64;
+        while (i < all.len) decreases (all.len - i) {
+            string:one = string_from_bytes(all[i].ptr, all[i].len);
+            fixed uint8[]:b = string_bytes(one);
+            if (raw is_named(b, name)) {
+                drop add_bytes(@l, b);
+                drop list_push(@l, 0u8);
+                if (k < 2i64) { drop list_clear(@folder); drop add_bytes(@folder, b[(name.len + 1i64)...b.len]); }
+                if (k == 2i64) { drop list_clear(@remote); drop add_bytes(@remote, b[(name.len + 1i64)...b.len]); }
+                break;
+            }
+            i = i + 1i64;
+        }
+        k = k + 1i64;
+    }
+    discard(raw put_text(s, T_ENVIRONMENT, l[0i64...l.count]));
+    if (remote.count == 0i64) { drop add_bytes(@remote, string_bytes("pipewire-0")); }
+    // A whole path stands alone
+    bool:whole = (remote[0i64] == 47u8);
+    if (!whole) { if (folder.count == 0i64) { pass NIL; } drop list_push(@folder, 47u8); } else { drop list_clear(@folder); }
+    drop add_bytes(@folder, remote[0i64...remote.count]);
+    discard(raw put_text(s, T_SOCKET, folder[0i64...folder.count]));
+    pass NIL;
+};
+pub func:audio_engine = AudioEngine(EngineConfig->:c) never fails {
+    AudioEngine:e = AudioEngine{ s: raw share(raw engine_words()), rate: raw between64(c.rate, 8000i64, 192000i64), sounds: raw list_init::<Sound>(16i64), started: raw list_init::<Started>(MOST_VOICES), number: 0i64, streams: [], last_stream: 0i64, latest: 0i64 };
+    Shared:s = e.s;
+    drop set(s, W_RATE, e.rate);
+    drop set(s, W_QUANTUM, raw between64(c.quantum, 32i64, MOST_AT_ONCE));
+    drop set(s, W_DEPTH, raw between64(c.depth, 2i64, 16i64));
+    drop set(s, W_WISH, c.backend =>! int64);
+    drop set(s, W_REST_AFTER, ((raw between64(c.rest_after_ms, 0i64, 1000000000i64)) * e.rate) / 1000i64);
+    drop set(s, W_CARD, c.card);
+    drop set(s, W_DEVICE, c.device);
+    discard(raw put_text(s, T_PROGRAM, string_bytes(c.helper)));
+    discard(raw put_text(s, T_NAME, string_bytes(c.name)));
+    drop tell_environment(s);
+    pass move(e);
+};
+// What the three threads are started with. False for `audio_works` when there wasn't enough memory.
+pub func:audio_shared = Shared(AudioEngine->:e) never fails { pass e.s; };
+pub func:audio_works = bool(AudioEngine->:e) never fails { pass e.s.count > 0i64; };
+// The threads end soon, and the block that started them can.
+pub func:audio_stop = NIL(AudioEngine->:e) never fails { drop set(e.s, W_STOP, 1i64); drop tell_change(e.s, W_MIXER_BELL); drop tell_change(e.s, W_FEEDER_BELL); drop tell_change(e.s, W_CONTROL_BELL); pass NIL; };
+// When the threads have ended: gives the memory back.
+pub func:audio_close = NIL(AudioEngine->:e) never fails {
+    int64:i = 0i64;
+    while (i < e.sounds.count) decreases (e.sounds.count - i) { Shared:w = e.sounds[i].words; drop unshare(w); i = i + 1i64; }
+    drop list_clear(@e.sounds);
+    drop unshare(e.s);
+    e.s = Shared{ address: 0i64, count: 0i64 };
+    pass NIL;
+};
+
+pub struct:EngineStatus = {
+    AudioBackend:backend; RealTimeGrant:priority;
+    bool:resting;                               // nothing has played for a while, and nothing runs until something does
+    int64:latency;                              // samples between the mixer and the ear
+    int64:gaps;                                 // how often there was nothing to play
+    int64:restarts;                             // how often the helper was started again
+    int64:device_rate;
+    int64:loudest_cut;                          // the gain that the limiter needed lately, Q30: 1.0 when nothing was too loud
+};
+pub func:audio_status = EngineStatus(AudioEngine->:e) never fails {
+    Shared:s = e.s;
+    pass EngineStatus{ backend: raw backend_at(raw get(s, W_BACKEND)), priority: raw grant_at(raw get(s, W_GRANT)), resting: (raw get(s, W_RESTING)) != 0i64, latency: raw get(s, W_LATENCY), gaps: raw get(s, W_GAPS), restarts: raw get(s, W_RESTARTS),
+                       device_rate: raw get(s, W_DEVICE_RATE), loudest_cut: raw get(s, W_QUIETEST) };
+};
+// How long this engine has been heard, in microseconds. It never goes back, whatever happens to the loudspeakers, and stands still while they rest.
+pub func:audible_us = int64(AudioEngine->:e) never fails {
+    int64:h = raw heard_now(e);
+    if (h >= 0i64) { e.latest = raw higher64(e.latest, ((h / e.rate) * 1000000i64) + (((h % e.rate) * 1000000i64) / e.rate)); }
+    pass e.latest;
+};
+// Which sample of the mix is heard now, or -1
+func:heard_now = int64(AudioEngine->:e) never fails {
+    ClockRead:r = raw read_clock(e.s, CLOCK_AT);
+    if (!r.good || (r.page.rate <= 0i64)) { pass -1i64; }
+    int64:now = is ((raw get(e.s, W_WISH)) == 4i64) : r.page.ns : mono_now();
+    pass raw higher64(0i64, (raw heard_at(@r.page, now)) - LIMITER_DELAY);
+};
+
+// --- Short sounds
+// What the mixer doesn't need any more
+func:clean_up = NIL(AudioEngine->:e) never fails {
+    Ring:r = raw retired_ring(e.s);
+    int64[1]:w = [];
+    int64:left = 256i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        if ((raw ring_take(@r, w[0i64...1i64])) == 0i64) { break; }
+        int64:i = 0i64;
+        while ((i < e.started.count) && (raw is_other(e, i, w[0i64]))) decreases (e.started.count - i) { i = i + 1i64; }
+        if (i < e.started.count) {
+            int64:k = e.started[i].sound;
+            e.sounds[k].playing = e.sounds[k].playing - 1i64;
+            e.started[i] = e.started[e.started.count - 1i64];
+            drop list_truncate(@e.started, e.started.count - 1i64);
+            if (e.sounds[k].leaving && (e.sounds[k].playing == 0i64)) { drop forget_sound(e, k); }
+        }
+    }
+    pass NIL;
+};
+func:is_other = bool(AudioEngine->:e, int64:i, int64:n) never fails { pass e.started[i].number != n; };
+func:forget_sound = NIL(AudioEngine->:e, int64:k) never fails { Shared:w = e.sounds[k].words; drop unshare(w); e.sounds[k] = Sound{ words: Shared{ address: 0i64, count: 0i64 }, playing: 0i64, leaving: false, used: false }; pass NIL; };
+func:is_used = bool(AudioEngine->:e, int64:k) never fails { pass e.sounds[k].used; };
+// Samples with two channels at the rate of the mix. The answer is the sound's number for audio_play, or -1 when there is no memory.
+pub func:audio_load = int64(AudioEngine->:e, fixed int32[]:samples) never fails {
+    int64:n = samples.len / 2i64;
+    if (n < 1i64) { pass -1i64; }
+    Shared:w = raw share(n);
+    if (w.count == 0i64) { pass -1i64; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop poke(w, i, raw frame_of(samples[2i64 * i] => int64, samples[(2i64 * i) + 1i64] => int64)); i = i + 1i64; }
+    discard(raw keep_in_memory(w));
+    Sound:one = Sound{ words: w, playing: 0i64, leaving: false, used: true };
+    int64:k = 0i64;
+    while ((k < e.sounds.count) && (raw is_used(e, k))) decreases (e.sounds.count - k) { k = k + 1i64; }
+    if (k < e.sounds.count) { e.sounds[k] = one; } else { drop list_push(@e.sounds, one); }
+    pass k;
+};
+// A whole file, WAV, FLAC or Ogg with Opus, of up to `most` seconds. -1 when it can't be read.
+pub func:audio_load_file = int64(AudioEngine->:e, fixed uint8[]:file, int64:most) never fails {
+    AudioFile:f = raw audio_open(file);
+    List<int32>:x = raw list_init::<int32>(65536i64);
+    AudioStatus:s = raw audio_read_all(@f, file, e.rate, (raw between64(most, 1i64, 86400i64)) * e.rate, @x);
+    if ((s != AudioStatus.Ok) && (s != AudioStatus.TooLarge)) { pass -1i64; }
+    pass (raw audio_load(e, x[0i64...x.count]));
+};
+// The sound isn't needed any more. What still plays of it is heard to its end.
+pub func:audio_unload = NIL(AudioEngine->:e, int64:sound) never fails {
+    drop clean_up(e);
+    if ((sound < 0i64) || (sound >= e.sounds.count)) { pass NIL; }
+    if (!(raw is_used(e, sound))) { pass NIL; }
+    e.sounds[sound].leaving = true;
+    if (e.sounds[sound].playing == 0i64) { drop forget_sound(e, sound); }
+    pass NIL;
+};
+func:tell = bool(AudioEngine->:e, Command:c, int64:a, int64:b) never fails {
+    Ring:r = raw command_ring(e.s);
+    int64[8]:w = [c =>! int64, a, b, 0i64, 0i64, 0i64, 0i64, 0i64];
+    bool:good = raw ring_put(@r, w[0i64...8i64]);
+    drop wake_mixer(e.s);
+    pass good;
+};
+// Plays a sound: how loud (1.0 has 30 fractional bits), where between the loudspeakers (-1 to 1, the same), how fast (the same, 1/16 to 16), and how often again when it is over (-1 for ever). The answer is the voice's number, or 0
+// when there are 64 already or the mixer doesn't listen.
+pub func:audio_play_as = int64(AudioEngine->:e, int64:sound, int64:gain, int64:place, int64:speed, int64:again) never fails {
+    drop clean_up(e);
+    if ((sound < 0i64) || (sound >= e.sounds.count) || (e.started.count >= MOST_VOICES)) { pass 0i64; }
+    if (!(raw is_used(e, sound)) || e.sounds[sound].leaving) { pass 0i64; }
+    Shared:w = e.sounds[sound].words;
+    Ring:r = raw command_ring(e.s);
+    int64:n = e.number + 1i64;
+    int64[8]:c = [Command.Play =>! int64, n, w.address, w.count, raw between64(gain, 0i64, MOST_GAIN), raw between64(place, -ONE_Q30, ONE_Q30), 4i64 * (raw between64(speed, ONE_Q30 / 16i64, 16i64 * ONE_Q30)), raw higher64(again, -1i64)];
+    if (!(raw ring_put(@r, c[0i64...8i64]))) { pass 0i64; }
+    drop wake_mixer(e.s);
+    e.number = n;
+    e.sounds[sound].playing = e.sounds[sound].playing + 1i64;
+    drop list_push(@e.started, Started{ number: n, sound: sound });
+    pass n;
+};
+pub func:audio_play = int64(AudioEngine->:e, int64:sound, int64:gain, int64:place) never fails { pass (raw audio_play_as(e, sound, gain, place, ONE_Q30, 0i64)); };
+// These answer false when more was asked for at once than the mixer could take: ask again.
+pub func:audio_stop_voice = bool(AudioEngine->:e, int64:voice) never fails { pass (raw tell(e, Command.Stop, voice, 0i64)); };
+pub func:audio_stop_all = bool(AudioEngine->:e) never fails { pass (raw tell(e, Command.StopAll, 0i64, 0i64)); };
+pub func:audio_voice_gain = bool(AudioEngine->:e, int64:voice, int64:gain) never fails { pass (raw tell(e, Command.VoiceGain, voice, raw between64(gain, 0i64, MOST_GAIN))); };
+pub func:audio_voice_place = bool(AudioEngine->:e, int64:voice, int64:place) never fails { pass (raw tell(e, Command.VoicePlace, voice, raw between64(place, -ONE_Q30, ONE_Q30))); };
+pub func:audio_master_gain = bool(AudioEngine->:e, int64:gain) never fails { pass (raw tell(e, Command.Master, raw between64(gain, 0i64, MOST_GAIN), 0i64)); };
+pub func:audio_mute = bool(AudioEngine->:e, bool:silent) never fails { pass (raw tell(e, Command.Mute, is (silent) : 1i64 : 0i64, 0i64)); };
+pub func:audio_voices = int64(AudioEngine->:e) never fails { drop clean_up(e); pass e.started.count; };
+
+// --- Streams: music, a film's sound, a call. Packets come from a demuxer; the clock says which moment of them is heard now.
+func:place_of = int64(AudioEngine->:e, int64:stream) never fails {
+    int64:k = stream & 3i64;
+    pass (is ((stream > 0i64) && (e.streams[k] == stream)) : raw stream_at(k) : -1i64);
+};
+// A new stream: `track` is what the demuxer knows of it, and `first_us` the time of the first sample that should be heard. 0 when four are open already.
+pub func:stream_open = int64(AudioEngine->:e, AudioTrackInfo->:track, int64:first_us) never fails {
+    int64:k = 0i64;
+    while ((k < MOST_STREAMS) && (raw is_taken(e, k))) decreases (MOST_STREAMS - k) { k = k + 1i64; }
+    if (k == MOST_STREAMS) { pass 0i64; }
+    Ring:r = raw packet_ring(e.s, k);
+    int64:form = is (track.form == PrivateForm.Mp4) : 256i64 : 0i64;
+    int64[6]:about = [(raw number_of_codec(track.codec)) | form, track.rate_hz, track.channels, track.delay_frames, track.preroll_frames, first_us];
+    if (!(raw put_entry(@r, ENTRY_OPEN, @about, track.codec_private[0i64...track.codec_private.len]))) { pass 0i64; }
+    int64:at = raw stream_at(k);
+    drop set(e.s, at + S_PAUSED, 0i64);
+    drop set(e.s, at + S_GAIN, ONE_Q30);
+    drop set(e.s, at + S_OPEN, 1i64);
+    drop tell_change(e.s, W_FEEDER_BELL);
+    e.last_stream = e.last_stream + 1i64;
+    e.streams[k] = (4i64 * e.last_stream) + k;
+    pass e.streams[k];
+};
+func:is_taken = bool(AudioEngine->:e, int64:k) never fails { pass e.streams[k] != 0i64; };
+#[derive(Copy)]
+pub enum:StreamPush = { Taken; Full; Closed; };         // Full: two seconds or so are waiting; try again in a moment
+// A packet, or a piece of PCM of any length. `time_us` is when it should be heard, or NO_TIME when it follows the one before; `cut` samples at its end aren't heard.
+pub func:stream_push = StreamPush(AudioEngine->:e, int64:stream, int64:time_us, int64:cut, fixed uint8[]:packet) never fails {
+    int64:at = raw place_of(e, stream);
+    if (at < 0i64) { pass StreamPush.Closed; }
+    Ring:r = raw packet_ring(e.s, stream & 3i64);
+    int64[6]:about = [time_us, cut, 0i64, 0i64, 0i64, 0i64];
+    if (!(raw put_entry(@r, ENTRY_PACKET, @about, packet))) { pass StreamPush.Full; }
+    drop tell_change(e.s, W_FEEDER_BELL);
+    pass StreamPush.Taken;
+};
+func:put_plain = bool(AudioEngine->:e, int64:stream, int64:kind, int64:a, int64:b) never fails {
+    Ring:r = raw packet_ring(e.s, stream & 3i64);
+    int64[6]:about = [a, b, 0i64, 0i64, 0i64, 0i64];
+    uint8[1]:none = [0u8];
+    bool:good = raw put_entry(@r, kind, @about, none[0i64...0i64]);
+    drop tell_change(e.s, W_FEEDER_BELL);
+    pass good;
+};
+// No more packets follow.
+pub func:stream_end = bool(AudioEngine->:e, int64:stream) never fails { if ((raw place_of(e, stream)) < 0i64) { pass false; } pass (raw put_plain(e, stream, ENTRY_END, 0i64, 0i64)); };
+// After a jump to another place: what waits isn't heard any more, and nothing before `time_us`. The packets that follow may begin some time before that, as decoders need it.
+pub func:stream_flush = bool(AudioEngine->:e, int64:stream, int64:time_us) never fails {
+    int64:at = raw place_of(e, stream);
+    if (at < 0i64) { pass false; }
+    int64:n = (raw get(e.s, at + S_FLUSHES)) + 1i64;
+    if (!(raw put_plain(e, stream, ENTRY_FLUSH, n, time_us))) { pass false; }
+    drop set(e.s, at + S_FLUSHES, n);
+    pass true;
+};
+pub func:stream_pause = NIL(AudioEngine->:e, int64:stream, bool:paused) never fails { int64:at = raw place_of(e, stream); if (at >= 0i64) { drop set(e.s, at + S_PAUSED, is (paused) : 1i64 : 0i64); drop wake_mixer(e.s); } pass NIL; };
+pub func:stream_gain = NIL(AudioEngine->:e, int64:stream, int64:gain) never fails { int64:at = raw place_of(e, stream); if (at >= 0i64) { drop set(e.s, at + S_GAIN, raw between64(gain, 0i64, MOST_GAIN)); } pass NIL; };
+pub func:stream_close = NIL(AudioEngine->:e, int64:stream) never fails {
+    int64:at = raw place_of(e, stream);
+    if (at < 0i64) { pass NIL; }
+    discard(raw stream_flush(e, stream, 0i64));
+    drop set(e.s, at + S_OPEN, 0i64);
+    e.streams[stream & 3i64] = 0i64;
+    pass NIL;
+};
+pub struct:StreamState = {
+    bool:good;                                  // whether there is such a stream, and it can be decoded
+    AudioStatus:status;
+    bool:audible;                               // whether anything of it has been heard, since it was opened or flushed
+    int64:time_us;                              // of the sample that is at the loudspeaker now; while it is paused this stands still
+    bool:over;                                  // everything has been heard
+    int64:waiting;                              // decoded samples that the mixer hasn't used yet
+    int64:broken; int64:gaps;                   // packets that couldn't be read, and how often there wasn't enough
+};
+pub func:stream_state = StreamState(AudioEngine->:e, int64:stream) never fails {
+    StreamState:q = StreamState{ good: false, status: AudioStatus.End, audible: false, time_us: 0i64, over: true, waiting: 0i64, broken: 0i64, gaps: 0i64 };
+    int64:at = raw place_of(e, stream);
+    if (at < 0i64) { pass q; }
+    Shared:s = e.s;
+    Ring:r = raw pcm_ring(s, stream & 3i64);
+    RingState:p = raw ring_state(@r);
+    Ring:packets = raw packet_ring(s, stream & 3i64);
+    RingState:w = raw ring_state(@packets);
+    q.status = raw status_at(raw get(s, at + S_STATUS));
+    q.good = (q.status == AudioStatus.Ok);
+    q.waiting = p.filled;
+    q.broken = raw get(s, at + S_BROKEN);
+    q.gaps = raw get(s, at + S_GAPS);
+    q.over = false;
+    int64:from = raw get(s, at + S_FROM);
+    if ((raw get(s, at + S_FLUSHES)) != (raw get(s, at + S_FLUSHED))) { pass q; }
+    int64:last = raw get(s, at + S_END);
+    int64:heard = raw heard_now(e);
+    if (heard < 0i64) { pass q; }
+    // Which of its own samples that is
+    int64:steps = raw get(s, at + S_STEPS);
+    int64:i = steps - 1i64;
+    int64:own = -1i64;
+    int64:tries = 0i64;
+    while ((i >= 0i64) && (tries < HISTORY - 4i64)) decreases (i + 1i64) {
+        int64:h = at + S_HISTORY + (3i64 * (i & (HISTORY - 1i64)));
+        int64:mixed = raw get(s, h);
+        int64:first = raw get(s, h + 1i64);
+        int64:n = raw get(s, h + 2i64);
+        if (mixed <= heard) { own = first + (raw lower64(heard - mixed, n)); break; }
+        i = i - 1i64;
+        tries = tries + 1i64;
+    }
+    // Meanwhile the mixer may have written over what was read
+    if ((raw get(s, at + S_STEPS)) - i >= HISTORY) { own = -1i64; }
+    q.over = ((last >= 0i64) && (w.filled == 0i64) && (p.filled == 0i64) && (own >= last - 1i64));
+    if (own <= from) { pass q; }
+    // And which time it has
+    int64:marks = raw get(s, at + S_MARKS);
+    i = marks - 1i64;
+    tries = 0i64;
+    while ((i >= 0i64) && (tries < MARKS - 4i64)) decreases (i + 1i64) {
+        int64:m = at + S_MARK + (2i64 * (i & (MARKS - 1i64)));
+        int64:sample = raw get(s, m);
+        int64:time = raw get(s, m + 1i64);
+        if (sample <= own) { q.time_us = time + (((own - sample) * 1000000i64) / e.rate); q.audible = true; break; }
+        i = i - 1i64;
+        tries = tries + 1i64;
+    }
+    pass q;
+};
+func:status_at = AudioStatus(int64:n) pure never fails {
+    pick (n) { (0i64) { pass AudioStatus.Ok; }, (2i64) { pass AudioStatus.MoreBytes; }, (3i64) { pass AudioStatus.NotThis; }, (4i64) { pass AudioStatus.Damaged; }, (5i64) { pass AudioStatus.Unsupported; }, (6i64) { pass AudioStatus.TooLarge; }, (*) { pass AudioStatus.End; } }
+};
+
+// --- Loudspeakers, as PipeWire knows them
+// Asks for the list. audio_outputs has it a moment later: a line for each, with a name for audio_choose_output, a tab, and what people call it.
+pub func:audio_ask_outputs = NIL(AudioEngine->:e) never fails { discard(raw add(e.s, W_LIST_ASKED, 1i64)); drop tell_change(e.s, W_CONTROL_BELL); pass NIL; };
+pub func:audio_has_outputs = bool(AudioEngine->:e) never fails { pass (raw get(e.s, W_LISTED)) == (raw get(e.s, W_LIST_ASKED)); };
+pub func:audio_outputs = List<uint8>(AudioEngine->:e) never fails {
+    int64:n = raw between64(raw get(e.s, LIST_AT), 0i64, 8i64 * (LIST_WORDS - 1i64));
+    List<uint8>:l = raw list_init::<uint8>(n + 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@l, (raw get_at(e.s, (8i64 * (LIST_AT + 1i64)) + i, 1i64)) =>! uint8); i = i + 1i64; }
+    pass move(l);
+};
+// An empty name is the one that the desktop's settings say. What plays goes on there.
+pub func:audio_choose_output = bool(AudioEngine->:e, string:name) never fails {
+    if (!(raw put_text(e.s, T_OUTPUT, string_bytes(name)))) { pass false; }
+    discard(raw add(e.s, W_OUTPUTS, 1i64));
+    drop tell_change(e.s, W_CONTROL_BELL);
+    pass true;
+};
+
+// --- Without threads: for tests, and to make files
+pub struct:OfflineMixer = { Mixer:mixer; List<StreamFeed>:feeds; List<int64>:left; List<int64>:right; List<int64>:words; };
+pub func:offline_mixer = OfflineMixer(AudioEngine->:e) never fails {
+    OfflineMixer:m = OfflineMixer{ mixer: raw mixer(e.s), feeds: raw list_init::<StreamFeed>(MOST_STREAMS), left: raw zeros(MOST_AT_ONCE), right: raw zeros(MOST_AT_ONCE), words: raw zeros(MOST_AT_ONCE) };
+    int64:k = 0i64;
+    while (k < MOST_STREAMS) decreases (MOST_STREAMS - k) { drop list_push(@m.feeds, raw stream_feed(k)); k = k + 1i64; }
+    drop set(e.s, W_BACKEND, AudioBackend.Offline =>! int64);
+    drop set(e.s, W_WISH, AudioBackend.Offline =>! int64);
+    pass move(m);
+};
+// The next n samples of everything that plays, behind those in `out`. The same commands give the same samples on every machine.
+pub func:audio_render = NIL(AudioEngine->:e, OfflineMixer->:m, int64:n, List<int32>->:out) never fails {
+    int64:quantum = raw between64(raw get(e.s, W_QUANTUM), 32i64, MOST_AT_ONCE);
+    int64:left = n;
+    while (left > 0i64) decreases left {
+        int64:some = raw lower64(left, quantum);
+        int64:k = 0i64;
+        while (k < MOST_STREAMS) decreases (MOST_STREAMS - k) { int64:turns = 0i64; while ((turns < 64i64) && (raw feed(@m.feeds[k], e.s))) decreases (64i64 - turns) { turns = turns + 1i64; } k = k + 1i64; }
+        drop mix(@m.mixer, m.left[0i64...some], m.right[0i64...some], m.words[0i64...some]);
+        int64:i = 0i64;
+        while (i < some) decreases (some - i) { drop list_push(out, (raw left_of(m.words[i])) =>! int32); drop list_push(out, (raw right_of(m.words[i])) =>! int32); i = i + 1i64; }
+        ClockPage:c = ClockPage{ ns: mono_now(), written: m.mixer.made, waiting: 0i64, rate: e.rate };
+        drop tell_clock(e.s, CLOCK_AT, @c);
+        left = left - some;
+    }
+    pass NIL;
+};
+
+// --- The thread that mixes
+#[derive(Copy)]
+enum:Way = { None; Helper; Card; Nowhere; };
+struct:Outlet = {
+    Way:way;
+    int64:helper; Shared:page;                  // the helper that it knows, and its memory
+    int64:base;                                 // which sample of the mix is the ring's first one
+    int64:bell; int64:bell_ns;                  // when the helper took something for the last time
+    AlsaOut<SysPcm>:card; int64:try_at;
+    int64:since; int64:silent_base;             // when it began to play to nobody, and how many samples there were then
+    int64:began;
+    bool:resting; int64:patient_until;          // loudspeakers that have slept take a moment
+};
+func:no_card = AlsaOut<SysPcm>(int64:rate, int64:quantum) never fails { pass (raw alsa_out(SysPcm{ handle: -1i64 }, rate, quantum, 2i64)); };
+// Another helper, or none any more
+func:meet_helper = NIL(Outlet->:o, Shared:s, int64:now) never fails {
+    int64:helper = raw get(s, W_HELPER);
+    if (helper != o.helper) {
+        // Nothing of the old one is looked at from here on
+        int64:before = o.helper;
+        o.helper = helper;
+        if (o.way == Way.Helper) { o.way = Way.None; }
+        drop set(s, W_HELPER_LEFT, before);
+        if (helper != 0i64) { o.page = Shared{ address: raw get(s, W_HELPER_AT), count: raw get(s, W_HELPER_WORDS) }; o.bell = raw get(o.page, H_BELL); o.bell_ns = now; }
+    }
+    pass NIL;
+};
+// Another way to the loudspeakers, if there is a better one now
+func:choose = NIL(Outlet->:o, Mixer->:m, Shared:s, int64:now) never fails {
+    int64:wish = raw get(s, W_WISH);
+    drop meet_helper(o, s, now);
+    if (o.helper != 0i64) {
+        HelperState:state = raw helper_state(o.page);
+        if (((state == HelperState.Playing) || (state == HelperState.Connecting)) && (o.way != Way.Helper) && ((state == HelperState.Playing) || (now - o.bell_ns < 2000000000i64))) {
+            if (o.way == Way.Card) { drop alsa_close(@o.card); }
+            o.way = Way.Helper;
+            o.bell_ns = now;
+            drop set(s, W_DEVICE_RATE, raw get(s, W_RATE));
+        }
+        if ((o.way == Way.Helper) && ((state == HelperState.Failed) || ((state != HelperState.Playing) && (now - o.bell_ns > 2000000000i64)))) { o.way = Way.None; }
+    }
+    if ((o.way == Way.None) || (o.way == Way.Nowhere)) {
+        bool:card = ((wish == 2i64) || ((wish == 0i64) && ((raw get(s, W_SERVER)) == 2i64)));
+        if (card && (now >= o.try_at)) {
+            o.try_at = now + 1000000000i64;
+            drop open_card(o, s);
+            if (o.card.good) { o.way = Way.Card; drop set(s, W_DEVICE_RATE, o.card.rate); pass NIL; }
+        }
+    }
+    if (o.way == Way.None) {
+        // At the beginning it isn't known yet whether there is a server: what is played first shouldn't be lost
+        if ((wish < 2i64) && ((raw get(s, W_SERVER)) == 0i64) && (now - o.began < 3000000000i64)) { pass NIL; }
+        o.way = Way.Nowhere;
+        o.since = now;
+        o.silent_base = m.made;
+    }
+    pass NIL;
+};
+func:open_card = NIL(Outlet->:o, Shared:s) never fails {
+    int64:card = raw get(s, W_CARD);
+    int64:device = raw get(s, W_DEVICE);
+    drop alsa_close(@o.card);
+    if (card >= 0i64) { o.card = raw alsa_out(raw sys_playback(card, raw higher64(device, 0i64)), raw get(s, W_RATE), raw get(s, W_QUANTUM), raw higher64(3i64, raw get(s, W_DEPTH))); pass NIL; }
+    List<SoundDevice>:l = raw sound_devices();
+    int64:i = 0i64;
+    while (i < l.count) decreases (l.count - i) {
+        o.card = raw alsa_out(raw sys_playback(l[i].card, l[i].device), raw get(s, W_RATE), raw get(s, W_QUANTUM), raw higher64(3i64, raw get(s, W_DEPTH)));
+        if (o.card.good) { pass NIL; }
+        drop alsa_close(@o.card);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:tell_time = NIL(Shared:s, int64:ns, int64:written, int64:waiting) never fails {
+    ClockPage:c = ClockPage{ ns: ns, written: written, waiting: raw higher64(waiting, 0i64), rate: raw get(s, W_RATE) };
+    drop tell_clock(s, CLOCK_AT, @c);
+    drop set(s, W_LATENCY, c.waiting + LIMITER_DELAY);
+    pass NIL;
+};
+// Nothing has played for a while. The card is given back, or PipeWire told that it may switch it off, and nobody wakes up until there is something to play
+func:go_to_rest = NIL(Outlet->:o, Shared:s) never fails {
+    if (o.way == Way.Card) { drop alsa_close(@o.card); o.way = Way.None; }
+    o.resting = true;
+    drop set(s, W_RESTING, 1i64);
+    drop tell_change(s, W_CONTROL_BELL);
+    pass NIL;
+};
+func:sleep_on = NIL(Outlet->:o, Mixer->:m, Shared:s, int64:n, int64:now) never fails {
+    // The bell first: what is asked for after this rings it again
+    int64:bell = raw get(s, W_MIXER_BELL);
+    if ((raw get(s, W_STOP)) != 0i64) { pass NIL; }
+    drop meet_helper(o, s, now);
+    if (!(raw has_work(m, n))) { drop wait_for_change(s, W_MIXER_BELL, bell, 2000000000i64); pass NIL; }
+    o.resting = false;
+    o.way = is (o.helper != 0i64) : Way.Helper : Way.None;
+    o.bell_ns = now;
+    o.patient_until = now + 2000000000i64;
+    o.try_at = 0i64;
+    m.still = 0i64;
+    drop set(s, W_RESTING, 0i64);
+    drop tell_change(s, W_CONTROL_BELL);
+    drop tell_change(s, W_FEEDER_BELL);
+    pass NIL;
+};
+// Mixes a quantum, or waits for a moment until there is room for one
+func:one_step = NIL(Outlet->:o, Mixer->:m, Shared:s, int64[]:left, int64[]:right, int64[]:words) never fails {
+    int64:now = mono_now();
+    int64:rate = raw get(s, W_RATE);
+    int64:n = words.len;
+    if (o.resting) { drop sleep_on(o, m, s, n, now); pass NIL; }
+    int64:rest_after = raw get(s, W_REST_AFTER);
+    if ((rest_after > 0i64) && (m.still >= rest_after)) { drop go_to_rest(o, s); pass NIL; }
+    drop choose(o, m, s, now);
+    drop set(s, W_BACKEND, is (o.way == Way.Helper) : 1i64 : (is (o.way == Way.Card) : 2i64 : 3i64));
+    pick (o.way) {
+        (Way.Helper) {
+            int64:bell = raw get(o.page, H_BELL);
+            if (bell != o.bell) { o.bell = bell; o.bell_ns = now; }
+            Ring:r = raw helper_ring(o.page);
+            RingState:q = raw ring_state(@r);
+            ClockRead:c = raw read_clock(o.page, H_CLOCK);
+            bool:sane = (c.good && (c.page.written >= 0i64) && (c.page.written <= q.head) && (c.page.waiting >= 0i64) && (c.page.waiting <= 10i64 * rate) && (c.page.ns <= now + 1000000000i64) && (c.page.ns >= now - 10000000000i64));
+            // Behind what the clock knows there is what still lies in the ring
+            if (sane) { drop tell_time(s, c.page.ns, o.base + c.page.written, c.page.waiting); drop set(s, W_LATENCY, c.page.waiting + q.filled + LIMITER_DELAY); }
+            drop set(s, W_GAPS, raw get(o.page, H_GAPS));
+            // As much as it takes at once has to be there, and a little more
+            int64:at_once = raw between64(raw get(o.page, H_CLOCK + 5i64), 0i64, 8192i64);
+            // At first nobody knows how much that is. What was too much is gone a moment later
+            int64:aim = is (at_once == 0i64) : 4096i64 : raw lower64(raw higher64(n * (raw get(s, W_DEPTH)), at_once + n), HELPER_FRAMES - n);
+            bool:stuck = (now - o.bell_ns > 400000000i64) && (now > o.patient_until);
+            if (((q.filled + n <= aim) || (q.filled < at_once)) && !stuck && (q.free >= n)) {
+                o.base = m.made - q.head;
+                drop mix(m, left, right, words);
+                discard(raw ring_put(@r, words));
+                if (!sane) { drop tell_time(s, now, m.made, q.filled + n); }
+                pass NIL;
+            }
+            drop wait_for_change(o.page, H_BELL, bell, 50000000i64);
+            if (stuck) {
+                // Nobody takes anything: the time goes on all the same
+                int64:due = ((mono_now() - now) * rate) / 1000000000i64;
+                while (due >= n) decreases due { drop mix(m, left, right, words); due = due - n; }
+                drop tell_time(s, mono_now(), m.made, 0i64);
+            }
+        },
+        (Way.Card) {
+            AlsaStep:a = raw alsa_push(@o.card);
+            if (a == AlsaStep.Empty) { drop mix(m, left, right, words); drop alsa_fill(@o.card, words); a = raw alsa_push(@o.card); }
+            drop set(s, W_GAPS, o.card.gaps);
+            if (a == AlsaStep.Gone) { drop alsa_close(@o.card); o.way = Way.None; pass NIL; }
+            drop tell_time(s, mono_now(), m.made, raw alsa_waiting(@o.card));
+            if (a == AlsaStep.Full) { discard(raw o.card.io.await_room(100000000i64)); }
+        },
+        (Way.Nowhere) {
+            int64:gone = (((now - o.since) / 1000000i64) * rate) / 1000i64;
+            int64:ahead = (m.made - o.silent_base) - gone;
+            if (ahead < n * (raw get(s, W_DEPTH))) { drop mix(m, left, right, words); ahead = ahead + n; if (ahead < -rate) { o.since = now; o.silent_base = m.made; } }
+            else { drop rest(raw between64(((ahead - (n * ((raw get(s, W_DEPTH)) - 1i64))) * 1000000000i64) / rate, 1000000i64, 50000000i64)); }
+            drop tell_time(s, now, m.made, ahead);
+        },
+        (*) { drop rest(2000000i64); }
+    }
+    pass NIL;
+};
+pub thread async func:audio_mixer = NIL(Shared:s) joins END_IN {
+    discard(raw keep_in_memory(s));
+    drop set(s, W_THREAD, sys(SYS_GETTID) ?| 0i64);
+    int64:n = raw between64(raw get(s, W_QUANTUM), 32i64, MOST_AT_ONCE);
+    Mixer:m = raw mixer(s);
+    List<int64>:left = raw zeros(n);
+    List<int64>:right = raw zeros(n);
+    List<int64>:words = raw zeros(n);
+    int64:now = mono_now();
+    Outlet:o = Outlet{ way: Way.None, helper: 0i64, page: Shared{ address: 0i64, count: 0i64 }, base: 0i64, bell: 0i64, bell_ns: now, card: raw no_card(raw get(s, W_RATE), n), try_at: 0i64, since: now, silent_base: 0i64, began: now, resting: false, patient_until: 0i64 };
+    while ((raw get(s, W_STOP)) == 0i64) unbounded { drop one_step(@o, @m, s, left[0i64...n], right[0i64...n], words[0i64...n]); }
+    drop alsa_close(@o.card);
+    drop set(s, W_HELPER_LEFT, o.helper);
+    pass NIL;
+};
+
+// --- The thread that decodes
+pub thread async func:audio_feeder = NIL(Shared:s) joins END_IN {
+    List<StreamFeed>:feeds = raw list_init::<StreamFeed>(MOST_STREAMS);
+    int64:k = 0i64;
+    while (k < MOST_STREAMS) decreases (MOST_STREAMS - k) { drop list_push(@feeds, raw stream_feed(k)); k = k + 1i64; }
+    while ((raw get(s, W_STOP)) == 0i64) unbounded {
+        int64:bell = raw get(s, W_FEEDER_BELL);
+        if ((raw get(s, W_STOP)) != 0i64) { break; }
+        bool:busy = false;
+        bool:open = false;
+        k = 0i64;
+        while (k < MOST_STREAMS) decreases (MOST_STREAMS - k) {
+            if (raw feed(@feeds[k], s)) { busy = true; }
+            if ((raw get(s, (raw stream_at(k)) + S_OPEN)) != 0i64) { open = true; }
+            k = k + 1i64;
+        }
+        // The mixer makes room without a word: who has something to decode looks again soon, unless it sleeps
+        if (busy) { drop wake_mixer(s); }
+        else { drop wait_for_change(s, W_FEEDER_BELL, bell, is (open && ((raw get(s, W_RESTING)) == 0i64)) : 10000000i64 : 2000000000i64); }
+    }
+    pass NIL;
+};
+
+// --- The thread that finds PipeWire
+func:own_text = string(fixed uint8[]:t) never fails { pass string_concat(string_from_bytes(t.ptr, t.len), ""); };
+func:text_of = string(Shared:s, int64:k) never fails { List<uint8>:b = raw get_text(s, k); pass (raw own_text(b[0i64...b.count])); };
+// Whether PipeWire is there at all. When it is and only the helper fails, the hardware isn't taken away from it
+func:has_server = bool(Shared:s) never fails {
+    List<uint8>:p = raw get_text(s, T_SOCKET);
+    if (p.count == 0i64) { pass false; }
+    drop list_push(@p, 0u8);
+    pass (sys(21i64, p[0i64...p.count].ptr, 0i64) ?| -1i64) == 0i64;
+};
+func:has_ended = bool(Bridge->:b) never fails {
+    int64:one = ((b.pidfd.value) => int64) | 4294967296i64;              // POLLIN when the process is over
+    pass (sys(7i64, @one, 1i64, 0i64) ?| 1i64) > 0i64;
+};
+pub thread async func:audio_control = NIL(Shared:s) joins END_IN {
+    int64:number = 0i64;                        // of the helper, and how many there were
+    int64:try_at = 0i64;
+    int64:patience = 500000000i64;
+    bool:asked = false;
+    int64:chosen = raw get(s, W_OUTPUTS);
+    while ((raw get(s, W_STOP)) == 0i64) unbounded {
+        int64:bell = raw get(s, W_CONTROL_BELL);
+        if ((raw get(s, W_STOP)) != 0i64) { break; }
+        int64:wish = raw get(s, W_WISH);
+        int64:mixer_thread = raw get(s, W_THREAD);
+        if (!asked && (mixer_thread > 0i64)) { asked = true; RealTimeGrant:g = raw ask_for_priority(mixer_thread); drop set(s, W_GRANT, g =>! int64); }
+        int64:now = mono_now();
+        if ((wish > 1i64) || (now < try_at)) { drop wait_for_change(s, W_CONTROL_BELL, bell, is ((wish > 1i64) && asked) : 2000000000i64 : (raw between64(try_at - now, 1000000i64, is (asked) : 2000000000i64 : 20000000i64))); continue; }
+        Result<Path>:p = path_parse(raw text_of(s, T_PROGRAM));
+        bool:worked = false;
+        if (!p.is_error) {
+            Path:program = move(p.value);
+            List<uint8>:environment = raw get_text(s, T_ENVIRONMENT);
+            List<uint8>:name = raw get_text(s, T_NAME);
+            List<uint8>:output = raw get_text(s, T_OUTPUT);
+            Result<Helper>:r = await start_helper(program, @environment, @name, @output, raw get(s, W_RATE));
+            if (!r.is_error) {
+                worked = true;
+                Helper:h = move(r.value);
+                number = number + 1i64;
+                drop set(s, W_HELPER_AT, h.page.address);
+                drop set(s, W_HELPER_WORDS, h.page.count);
+                drop set(s, W_HELPER, number);
+                drop wake_mixer(s);
+                drop set(s, W_SERVER, 1i64);
+                int64:began = mono_now();
+                int64:heard = raw get(h.page, H_BELL);
+                int64:heard_ns = began;
+                bool:kindly = true;
+                int64:told = 0i64;              // whether it knows that it may rest
+                // As long as it does what it should
+                while ((raw get(s, W_STOP)) == 0i64) unbounded {
+                    bell = raw get(s, W_CONTROL_BELL);
+                    if ((raw get(s, W_STOP)) != 0i64) { break; }
+                    now = mono_now();
+                    int64:rests = raw get(s, W_RESTING);
+                    if (rests != told) {
+                        Result<NIL>:a = await helper_active(@h, rests == 0i64);
+                        if (a.is_error) { kindly = false; break; }
+                        told = rests;
+                        heard_ns = mono_now();
+                        continue;
+                    }
+                    int64:b = raw get(h.page, H_BELL);
+                    HelperState:state = raw helper_state(h.page);
+                    if ((b != heard) || (state != HelperState.Playing)) { heard = b; heard_ns = now; }
+                    if ((raw has_ended(@h.bridge)) || (state == HelperState.Failed) || (now - heard_ns > 3000000000i64)) { kindly = false; break; }
+                    if ((raw get(s, W_OUTPUTS)) != chosen) { chosen = raw get(s, W_OUTPUTS); break; }
+                    int64:list = raw get(s, W_LIST_ASKED);
+                    if (list != (raw get(s, W_LISTED))) {
+                        Result<List<uint8>>:l = await helper_sinks(@h);
+                        if (!l.is_error) {
+                            List<uint8>:all = move(l.value);
+                            int64:i = 0i64;
+                            while (i < all.count) decreases (all.count - i) { drop put_at(s, (8i64 * (LIST_AT + 1i64)) + i, 1i64, all[i] => int64); i = i + 1i64; }
+                            drop set(s, LIST_AT, all.count);
+                        }
+                        drop set(s, W_LISTED, list);
+                    }
+                    drop wait_for_change(s, W_CONTROL_BELL, bell, is (told != 0i64) : 2000000000i64 : 50000000i64);
+                }
+                // The mixer has to let go of its memory first
+                drop set(s, W_HELPER, 0i64);
+                drop wake_mixer(s);
+                int64:turns = 0i64;
+                while ((turns < 400i64) && ((raw get(s, W_HELPER_LEFT)) != number)) decreases (400i64 - turns) { drop rest(5000000i64); turns = turns + 1i64; }
+                if ((raw get(s, W_HELPER_LEFT)) == number) { Result<NIL>:z = await end_helper(@h, kindly); if (z.is_error) { } }
+                if (!kindly) { discard(raw add(s, W_RESTARTS, 1i64)); }
+                // One that fails again at once isn't tried all the time
+                if (mono_now() - began > 10000000000i64) { patience = 500000000i64; }
+                try_at = mono_now() + (is (kindly) : 0i64 : patience);
+                if (!kindly) { patience = raw lower64(2i64 * patience, 30000000000i64); }
+            }
+        }
+        if (!worked) { drop set(s, W_SERVER, is (raw has_server(s)) : 1i64 : 2i64); try_at = mono_now() + patience; patience = raw lower64(2i64 * patience, 30000000000i64); if ((raw get(s, W_LISTED)) != (raw get(s, W_LIST_ASKED))) { drop set(s, LIST_AT, 0i64); drop set(s, W_LISTED, raw get(s, W_LIST_ASKED)); } }
+    }
+    pass NIL;
+};

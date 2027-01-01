@@ -1,0 +1,281 @@
+mod:wav;
+
+// WAV files: RIFF, and RF64 for what is larger than 4 GiB. Whole numbers of 8 to 32 bits, floating point of 32 and 64, and IMA ADPCM. What the numbers of a file say is worked out in 64 bits and never taken on
+// trust: CVE-2026-37555 of libsndfile was a product of two of them that was too large for 32.
+use "../contracts/audio_types.npk".*;
+
+pub struct:WavInfo = {
+    AudioStatus:status;
+    AudioCodec:codec;
+    int64:rate; int64:channels;
+    int64:block; int64:block_frames;            // bytes of a block, and samples of each channel in it. One, unless it is ADPCM
+    int64:frames;                               // of each channel, or -1 when the file doesn't say
+    int64:data_from; int64:data_bytes;          // where they are, and how many there are, or -1
+    int64:mask;                                 // which loudspeakers the channels are for, or 0
+};
+func:no_wav = WavInfo(AudioStatus:s) pure never fails {
+    pass WavInfo{ status: s, codec: AudioCodec.PcmS16, rate: 0i64, channels: 0i64, block: 0i64, block_frames: 1i64, frames: 0i64, data_from: 0i64, data_bytes: 0i64, mask: 0i64 };
+};
+func:little = int64(fixed uint8[]:b, int64:at, int64:n) never fails {
+    int64:v = 0i64;
+    int64:i = n;
+    while (i > 0i64) decreases i { i = i - 1i64; v = (v << 8i64) | (is ((at + i >= 0i64) && (at + i < b.len)) : b[at + i] => int64 : 0i64); }
+    pass v;
+};
+func:is_name = bool(fixed uint8[]:b, int64:at, int64:name) never fails { pass ((raw little(b, at, 4i64)) == name); };
+
+// What the beginning of a file says. MoreBytes when the samples don't begin within `b`, whose `data_from` then says how much there has to be.
+pub func:wav_open = WavInfo(fixed uint8[]:b) never fails {
+    if (b.len < 12i64) { WavInfo:q = raw no_wav(AudioStatus.MoreBytes); q.data_from = 12i64; pass q; }
+    bool:large = ((raw is_name(b, 0i64, 875972178i64)) || (raw is_name(b, 0i64, 875976514i64)));                 // "RF64", "BW64"
+    if (((!large) && (!(raw is_name(b, 0i64, 1179011410i64)))) || (!(raw is_name(b, 8i64, 1163280727i64)))) { pass (raw no_wav(AudioStatus.NotThis)); }         // "RIFF", "WAVE"
+    WavInfo:w = raw no_wav(AudioStatus.Damaged);
+    int64:data_size = -1i64;
+    bool:described = false;
+    int64:at = 12i64;
+    while (at + 8i64 <= b.len) decreases (b.len - at) {
+        int64:size = raw little(b, at + 4i64, 4i64);
+        int64:from = at + 8i64;
+        if (raw is_name(b, at, 1635017060i64)) {                // "data"
+            if (!described) { pass w; }
+            int64:n = is (size == 4294967295i64) : data_size : size;
+            w.data_from = from;
+            w.data_bytes = n;
+            w.frames = is (n < 0i64) : -1i64 : (n / w.block) * w.block_frames;
+            w.status = AudioStatus.Ok;
+            pass w;
+        }
+        if (from + size > b.len) { w.status = AudioStatus.MoreBytes; w.data_from = from + size + (size & 1i64) + 8i64; pass w; }
+        if ((raw is_name(b, at, 875983716i64)) && (size >= 24i64) && large) {               // "ds64"
+            int64:n = raw little(b, from + 8i64, 7i64);
+            if (b[from + 15i64] == 0u8) { data_size = n; }
+        }
+        if (raw is_name(b, at, 544501094i64)) {                 // "fmt "
+            AudioStatus:s = raw read_format(b, from, size, @w);
+            if (s != AudioStatus.Ok) { w.status = s; pass w; }
+            described = true;
+        }
+        at = from + size + (size & 1i64);
+    }
+    w.status = AudioStatus.MoreBytes;
+    w.data_from = at + 8i64;
+    pass w;
+};
+func:read_format = AudioStatus(fixed uint8[]:b, int64:at, int64:size, WavInfo->:w) never fails {
+    if (size < 14i64) { pass AudioStatus.Damaged; }
+    int64:tag = raw little(b, at, 2i64);
+    w.channels = raw little(b, at + 2i64, 2i64);
+    w.rate = raw little(b, at + 4i64, 4i64);
+    w.block = raw little(b, at + 12i64, 2i64);
+    int64:bits = is (size >= 16i64) : raw little(b, at + 14i64, 2i64) : 8i64;
+    if (tag == 65534i64) {
+        // An extended one: the loudspeakers, and what it really is at the beginning of a GUID that ends as they all do
+        if (size < 40i64) { pass AudioStatus.Damaged; }
+        w.mask = raw little(b, at + 20i64, 4i64);
+        tag = raw little(b, at + 24i64, 2i64);
+        if ((raw little(b, at + 26i64, 6i64)) != 68719476736i64) { pass AudioStatus.Unsupported; }
+    }
+    if ((w.channels < 1i64) || (w.rate < 1i64) || (w.rate > 1048575i64) || (w.block < 1i64)) { pass AudioStatus.Damaged; }
+    if (w.channels > MOST_CHANNELS) { pass AudioStatus.Unsupported; }
+    w.block_frames = 1i64;
+    if (tag == 17i64) {
+        if (bits != 4i64) { pass AudioStatus.Unsupported; }
+        w.codec = AudioCodec.Adpcm;
+        // Each channel has 4 bytes at the beginning, with a sample in them, and then groups of 4 with 8 more
+        int64:rest = (w.block / w.channels) - 4i64;
+        if ((rest < 0i64) || ((rest & 3i64) != 0i64) || ((w.block % w.channels) != 0i64)) { pass AudioStatus.Damaged; }
+        w.block_frames = (2i64 * rest) + 1i64;
+        if (size >= 20i64) { int64:n = raw little(b, at + 18i64, 2i64); if ((n < 1i64) || (n > w.block_frames)) { pass AudioStatus.Damaged; } w.block_frames = n; }
+        pass AudioStatus.Ok;
+    }
+    int64:bytes = (bits + 7i64) >> 3i64;
+    if (tag == 1i64) {
+        pick (bytes) { (1i64) { w.codec = AudioCodec.PcmU8; }, (2i64) { w.codec = AudioCodec.PcmS16; }, (3i64) { w.codec = AudioCodec.PcmS24; }, (4i64) { w.codec = AudioCodec.PcmS32; }, (*) { pass AudioStatus.Unsupported; } }
+    }
+    else if (tag == 3i64) {
+        if (bits == 32i64) { w.codec = AudioCodec.PcmF32; } else if (bits == 64i64) { w.codec = AudioCodec.PcmF64; } else { pass AudioStatus.Unsupported; }
+    }
+    else { pass AudioStatus.Unsupported; }
+    if (w.block != bytes * w.channels) { pass AudioStatus.Damaged; }
+    pass AudioStatus.Ok;
+};
+
+// A number in floating point, as Q30: rounded, held within what that can say, and 0 for what is no number.
+func:q30_of_float = int64(int64:mantissa, int64:exponent, bool:negative) pure never fails {
+    // mantissa 2^(exponent), times 2^30
+    int64:up = exponent + 30i64;
+    int64:v = 0i64;
+    if (up >= 0i64) { v = is ((up > 8i64) && (mantissa != 0i64)) : MOST_Q30 + 1i64 : mantissa << (raw lower64(up, 8i64)); }
+    else if (up > -62i64) { v = ((mantissa >> (-up - 1i64)) + 1i64) >> 1i64; }
+    pass (raw in_q30(is (negative) : -v : v));
+};
+pub func:q30_of_f32 = int64(int64:w) pure never fails {
+    int64:e = (w >> 23i64) & 255i64;
+    int64:m = w & 8388607i64;
+    if (e == 255i64) { pass 0i64; }
+    pass (raw q30_of_float(is (e == 0i64) : m : m | 8388608i64, (raw higher64(e, 1i64)) - 150i64, (w & 2147483648i64) != 0i64));
+};
+// `high` and `low` are the halves of its 64 bits.
+pub func:q30_of_f64 = int64(int64:high, int64:low) pure never fails {
+    int64:e = (high >> 20i64) & 2047i64;
+    int64:m = ((high & 1048575i64) << 32i64) | low;
+    if (e == 2047i64) { pass 0i64; }
+    pass (raw q30_of_float(is (e == 0i64) : m : m | 4503599627370496i64, (raw higher64(e, 1i64)) - 1075i64, (high & 2147483648i64) != 0i64));
+};
+
+// Samples of whole blocks as Q30, behind those in `out`; at most `most` for each channel. How many there were comes back.
+pub func:wav_decode = int64(WavInfo->:w, fixed uint8[]:b, int64:most, List<int32>->:out) never fails {
+    if ((w.status != AudioStatus.Ok) || (w.block < 1i64)) { pass 0i64; }
+    if (w.codec == AudioCodec.Adpcm) {
+        int64:done = 0i64;
+        int64:at = 0i64;
+        while ((at + w.block <= b.len) && (done < most)) decreases (b.len - at) {
+            done = done + (raw decode_adpcm(b[at...(at + w.block)], w.channels, raw lower64(w.block_frames, most - done), out));
+            at = at + w.block;
+        }
+        pass done;
+    }
+    int64:bytes = raw bytes_of_sample(w.codec);
+    int64:n = raw lower64(b.len / w.block, raw higher64(most, 0i64));
+    int64:i = 0i64;
+    while (i < n * w.channels) decreases ((n * w.channels) - i) {
+        int64:at = i * bytes;
+        int64:v = 0i64;
+        pick (w.codec) {
+            (AudioCodec.PcmU8) { v = ((b[at] => int64) - 128i64) << 23i64; },
+            (AudioCodec.PcmS16) { v = (raw with_sign(raw little(b, at, 2i64), 16i64)) << 15i64; },
+            (AudioCodec.PcmS24) { v = (raw with_sign(raw little(b, at, 3i64), 24i64)) << 7i64; },
+            (AudioCodec.PcmS32) { v = (raw with_sign(raw little(b, at, 4i64), 32i64)) >> 1i64; },
+            (AudioCodec.PcmF32) { v = raw q30_of_f32(raw little(b, at, 4i64)); },
+            (*) { v = raw q30_of_f64(raw little(b, at + 4i64, 4i64), raw little(b, at, 4i64)); }
+        }
+        drop list_push(out, v =>! int32);
+        i = i + 1i64;
+    }
+    pass n;
+};
+func:with_sign = int64(int64:v, int64:bits) pure never fails { pass (is ((v >> (bits - 1i64)) == 0i64) : v : v - (1i64 << bits)); };
+
+fixed int64[89]:STEPS = [7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 16i64, 17i64, 19i64, 21i64, 23i64, 25i64, 28i64, 31i64, 34i64, 37i64, 41i64, 45i64, 50i64, 55i64, 60i64, 66i64, 73i64, 80i64, 88i64, 97i64, 107i64,
+    118i64, 130i64, 143i64, 157i64, 173i64, 190i64, 209i64, 230i64, 253i64, 279i64, 307i64, 337i64, 371i64, 408i64, 449i64, 494i64, 544i64, 598i64, 658i64, 724i64, 796i64, 876i64, 963i64, 1060i64, 1166i64, 1282i64, 1411i64, 1552i64,
+    1707i64, 1878i64, 2066i64, 2272i64, 2499i64, 2749i64, 3024i64, 3327i64, 3660i64, 4026i64, 4428i64, 4871i64, 5358i64, 5894i64, 6484i64, 7132i64, 7845i64, 8630i64, 9493i64, 10442i64, 11487i64, 12635i64, 13899i64, 15289i64, 16818i64,
+    18500i64, 20350i64, 22385i64, 24623i64, 27086i64, 29794i64, 32767i64];
+fixed int64[8]:STEP_CHANGE = [-1i64, -1i64, -1i64, -1i64, 2i64, 4i64, 6i64, 8i64];
+func:decode_adpcm = int64(fixed uint8[]:b, int64:channels, int64:n, List<int32>->:out) never fails {
+    int64[8]:sample = [];
+    int64[8]:step = [];
+    int64:c = 0i64;
+    while (c < channels) decreases (channels - c) {
+        sample[c] = raw with_sign(raw little(b, 4i64 * c, 2i64), 16i64);
+        step[c] = raw lower64(raw little(b, (4i64 * c) + 2i64, 1i64), 88i64);
+        drop list_push(out, (sample[c] << 15i64) =>! int32);
+        c = c + 1i64;
+    }
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) {
+        int64:k = i - 1i64;
+        c = 0i64;
+        while (c < channels) decreases (channels - c) {
+            // 8 samples of one channel, and then 8 of the next
+            int64:at = (4i64 * channels) + (4i64 * ((channels * (k >> 3i64)) + c)) + ((k & 7i64) >> 1i64);
+            int64:v = ((raw little(b, at, 1i64)) >> (4i64 * (k & 1i64))) & 15i64;
+            int64:s = STEPS[step[c]];
+            int64:d = s >> 3i64;
+            if ((v & 1i64) != 0i64) { d = d + (s >> 2i64); }
+            if ((v & 2i64) != 0i64) { d = d + (s >> 1i64); }
+            if ((v & 4i64) != 0i64) { d = d + s; }
+            sample[c] = raw between64(is ((v & 8i64) != 0i64) : sample[c] - d : sample[c] + d, -32768i64, 32767i64);
+            step[c] = raw between64(step[c] + STEP_CHANGE[v & 7i64], 0i64, 88i64);
+            drop list_push(out, (sample[c] << 15i64) =>! int32);
+            c = c + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass (raw higher64(n, 1i64));
+};
+
+// --- Writing them
+func:put_little = NIL(List<uint8>->:o, int64:v, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; }
+    pass NIL;
+};
+// The beginning of a file with `frames` samples of each channel. False for what can't be written. A file of 4 GiB or more is an RF64.
+pub func:wav_begin = bool(List<uint8>->:o, AudioCodec:codec, int64:rate, int64:channels, int64:frames) never fails {
+    int64:bytes = raw bytes_of_sample(codec);
+    if ((bytes == 0i64) || (rate < 1i64) || (rate > 1048575i64) || (channels < 1i64) || (channels > MOST_CHANNELS) || (frames < 0i64) || (frames > 1099511627776i64)) { pass false; }
+    int64:block = bytes * channels;
+    int64:size = frames * block;
+    bool:real = ((codec == AudioCodec.PcmF32) || (codec == AudioCodec.PcmF64));
+    bool:large = (size > 4294967200i64);
+    bool:extended = ((channels > 2i64) || (bytes > 2i64));                 // what is more than two channels of 16 bits has to say so
+    int64:format = is (extended) : 40i64 : 16i64;
+    int64:head = 4i64 + (is (large) : 36i64 : 0i64) + 8i64 + format + 8i64;
+    drop put_little(o, is (large) : 875972178i64 : 1179011410i64, 4i64);
+    drop put_little(o, is (large) : 4294967295i64 : head + size + (size & 1i64), 4i64);
+    drop put_little(o, 1163280727i64, 4i64);
+    if (large) {
+        drop put_little(o, 875983716i64, 4i64);
+        drop put_little(o, 28i64, 4i64);
+        drop put_little(o, head + size + (size & 1i64), 8i64);
+        drop put_little(o, size, 8i64);
+        drop put_little(o, frames, 8i64);
+        drop put_little(o, 0i64, 4i64);
+    }
+    drop put_little(o, 544501094i64, 4i64);
+    drop put_little(o, format, 4i64);
+    int64:tag = is (real) : 3i64 : 1i64;
+    drop put_little(o, is (extended) : 65534i64 : tag, 2i64);
+    drop put_little(o, channels, 2i64);
+    drop put_little(o, rate, 4i64);
+    drop put_little(o, rate * block, 4i64);
+    drop put_little(o, block, 2i64);
+    drop put_little(o, 8i64 * bytes, 2i64);
+    if (extended) {
+        fixed int64[9]:PLACES = [0i64, 4i64, 3i64, 7i64, 51i64, 55i64, 63i64, 1807i64, 1599i64];       // the usual loudspeakers for so many channels
+        drop put_little(o, 22i64, 2i64);
+        drop put_little(o, 8i64 * bytes, 2i64);
+        drop put_little(o, PLACES[channels], 4i64);
+        drop put_little(o, tag, 2i64);
+        drop put_little(o, 68719476736i64, 6i64);
+        drop put_little(o, 8186198323179290752i64, 8i64);
+    }
+    drop put_little(o, 1635017060i64, 4i64);
+    drop put_little(o, is (large) : 4294967295i64 : size, 4i64);
+    pass true;
+};
+// A number of floating point from Q30, exactly: 31 bits that may have to be rounded to 24.
+pub func:f32_of_q30 = int64(int64:v) pure never fails {
+    if (v == 0i64) { pass 0i64; }
+    int64:m = is (v < 0i64) : -v : v;
+    int64:sign = is (v < 0i64) : 2147483648i64 : 0i64;
+    int64:e = 97i64;                    // of 2^-30
+    int64:n = 0i64;
+    while ((n < 32i64) && ((m >> (n + 1i64)) != 0i64)) decreases (32i64 - n) { n = n + 1i64; }
+    if (n > 23i64) {
+        int64:less = n - 23i64;
+        int64:rest = m & ((1i64 << less) - 1i64);
+        int64:half = 1i64 << (less - 1i64);
+        m = m >> less;
+        if ((rest > half) || ((rest == half) && ((m & 1i64) == 1i64))) { m = m + 1i64; }
+        if (m == 16777216i64) { m = 8388608i64; n = n + 1i64; }
+    } else { m = m << (23i64 - n); }
+    pass sign | ((e + n) << 23i64) | (m & 8388607i64);
+};
+// Samples in Q30 as those of a file. An odd number of bytes in all has to be followed by a zero.
+pub func:wav_encode = NIL(List<uint8>->:o, AudioCodec:codec, fixed int32[]:samples) never fails {
+    int64:i = 0i64;
+    while (i < samples.len) decreases (samples.len - i) {
+        int64:v = samples[i] => int64;
+        i = i + 1i64;
+        pick (codec) {
+            (AudioCodec.PcmU8) { drop put_little(o, (raw between64((v + 4194304i64) >> 23i64, -128i64, 127i64)) + 128i64, 1i64); },
+            (AudioCodec.PcmS16) { drop put_little(o, raw between64((v + 16384i64) >> 15i64, -32768i64, 32767i64), 2i64); },
+            (AudioCodec.PcmS24) { drop put_little(o, raw between64((v + 64i64) >> 7i64, -8388608i64, 8388607i64), 3i64); },
+            (AudioCodec.PcmS32) { drop put_little(o, raw between64(2i64 * v, LEAST_Q30, MOST_Q30), 4i64); },
+            (AudioCodec.PcmF32) { drop put_little(o, raw f32_of_q30(v), 4i64); },
+            (*) { }
+        }
+    }
+    pass NIL;
+};

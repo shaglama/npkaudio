@@ -1,0 +1,933 @@
+mod:opus_bands;
+
+// The bits of CELT, the half of Opus for music (RFC 6716, section 4.3): how loud each of 21 bands is, how many bits a band gets, and what direction the vector of its frequencies has. Whatever decides how many bits something
+// has is the same as in libopus to the last bit, or the rest of the frame would be read wrongly. The values themselves have more bits than its own.
+//
+// Follows libopus, Copyright 2001-2023 Xiph.Org and others; the conditions are in docs/OPUS-LICENSE.txt.
+use "../contracts/audio_types.npk".*;
+use "./opus_range.npk".*;
+use "./opus_tables.npk".*;
+
+pub fixed int64:BAND_COUNT = 21i64;
+pub fixed int64:ONE_VALUE = 1073741824i64;      // values of a band, whose squares add up to one, have 30 fractional bits
+pub fixed int64:ONE_STEP = 16777216i64;         // energies are logarithms to base 2 and have 24
+fixed int64:LARGEST_BAND = 176i64;
+
+pub func:band_at = int64(int64:band, int64:lm) never fails { pass (BANDS[band] => int64) << lm; };
+func:width_of = int64(int64:band) never fails { pass (BANDS[band + 1i64] => int64) - (BANDS[band] => int64); };
+func:part15 = int64(int64:a, int64:b) pure never fails { pass ((a * b) + 16384i64) >> 15i64; };
+pub func:shuffled = int64(int64:seed) pure never fails { pass ((seed * 1664525i64) + 1013904223i64) & 4294967295i64; };
+
+// --- Roots and powers
+func:bits_of_long = int64(int64:v) pure never fails { pass (is (v >= 4294967296i64) : 32i64 + (raw bits_of(v >> 32i64)) : raw bits_of(v)); };
+// The root of a number below 2^62, rounded down
+pub func:whole_root = int64(int64:v) pure never fails {
+    int64:left = v;
+    int64:r = 0i64;
+    int64:bit = 1i64 << (((raw higher64(raw bits_of_long(v), 1i64)) - 1i64) & 62i64);
+    while (bit != 0i64) decreases bit {
+        int64:t = r + bit;
+        r = r >> 1i64;
+        if (left >= t) { left = left - t; r = r + bit; }
+        bit = bit >> 2i64;
+    }
+    pass r;
+};
+// One over the root of a number from 1 to 2^62: m / 2^down, with 30 bits that are right
+pub struct:Inverse = { int64:m; int64:down; };
+pub func:over_root = Inverse(int64:v) pure never fails {
+    int64:up = (62i64 - (raw bits_of_long(raw higher64(v, 1i64)))) & 62i64;
+    int64:root = raw higher64(raw whole_root(v << up), 1i64);
+    pass Inverse{ m: 2305843009213693952i64 / root, down: 61i64 - (up >> 1i64) };
+};
+fixed int64[12]:INVERSE_Q30 = [1073741824i64, 536870912i64, 357913941i64, 268435456i64, 214748365i64, 178956971i64, 153391689i64, 134217728i64, 119304647i64, 107374182i64, 97612893i64, 89478485i64];
+// 2^x for 0 <= x < 1 with 24 fractional bits, with 30
+pub func:part_of_power = int64(int64:x) pure never fails {
+    int64:a = ((x & 16777215i64) * 744261118i64) >> 24i64;
+    int64:t = ONE_VALUE;
+    int64:k = 11i64;
+    while (k >= 0i64) decreases (k + 1i64) { t = ONE_VALUE + ((((a * t) >> 30i64) * INVERSE_Q30[k]) >> 30i64); k = k - 1i64; }
+    pass t;
+};
+// 2^-x for x >= 0
+func:one_over_power = int64(int64:x) pure never fails {
+    int64:v = -x;
+    int64:down = -(v >> 24i64);
+    pass (is (down > 40i64) : 0i64 : (raw part_of_power(v)) >> (raw between64(down, 0i64, 40i64)));
+};
+
+// --- How loud the bands are
+func:laplace = int64(fixed uint8[]:b, RangeReader->:r, int64:zero, int64:decay) never fails {
+    int64:v = 0i64;
+    int64:low = 0i64;
+    int64:size = zero;
+    int64:m = raw look_at(r, 32768i64);
+    if (m >= zero) {
+        v = 1i64;
+        low = zero;
+        size = (((32768i64 - 32i64 - zero) * (16384i64 - decay)) >> 15i64) + 1i64;
+        while ((size > 1i64) && (m >= low + (2i64 * size))) decreases (32768i64 - low) {
+            low = low + (2i64 * size);
+            size = ((((2i64 * size) - 2i64) * decay) >> 15i64) + 1i64;
+            v = v + 1i64;
+        }
+        if (size <= 1i64) { int64:d = (m - low) >> 1i64; v = v + d; low = low + (2i64 * d); }
+        if (m < low + size) { v = -v; } else { low = low + size; }
+    }
+    drop took(b, r, low, raw lower64(low + size, 32768i64), 32768i64);
+    pass v;
+};
+fixed int64[4]:FROM_BEFORE = [29440i64, 26112i64, 21248i64, 16384i64];
+fixed int64[4]:TO_NEXT = [30147i64, 22282i64, 12124i64, 6554i64];
+// `energy` has 21 numbers for each of two channels.
+pub func:read_energies = NIL(fixed uint8[]:b, RangeReader->:r, int64[]:energy, int64:first, int64:last, bool:alone, int64:channels, int64:lm) never fails {
+    int64[2]:before = [0i64, 0i64];
+    int64:keep = is (alone) : 0i64 : FROM_BEFORE[lm & 3i64];
+    int64:pass_on = is (alone) : 4915i64 : TO_NEXT[lm & 3i64];
+    int64:all = 8i64 * (r.stop - r.from);
+    int64:model = (84i64 * lm) + (is (alone) : 42i64 : 0i64);
+    int64:i = first;
+    while (i < last) decreases (last - i) {
+        int64:c = 0i64;
+        while (c < channels) decreases (channels - c) {
+            int64:left = all - (raw bits_spent(r));
+            int64:q = -1i64;
+            if (left >= 15i64) {
+                int64:at = model + (2i64 * (raw lower64(i, 20i64)));
+                q = raw laplace(b, r, (ENERGY_MODEL[at] => int64) << 7i64, (ENERGY_MODEL[at + 1i64] => int64) << 6i64);
+            }
+            else if (left >= 2i64) { q = raw symbol_of(b, r, TAPSET[0i64...3i64], 2i64); q = (q >> 1i64) ^ (-(q & 1i64)); }
+            else if (left >= 1i64) { q = is (raw rare_bit(b, r, 1i64)) : -1i64 : 0i64; }
+            q = q * ONE_STEP;
+            int64:k = i + (c * BAND_COUNT);
+            int64:v = (raw part15(keep, raw higher64(energy[k], -150994944i64))) + before[c] + q;
+            energy[k] = raw between64(v, -1099511627776i64, 1099511627776i64);
+            before[c] = before[c] + q - (raw part15(pass_on, q));
+            c = c + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub func:read_fine_energies = NIL(fixed uint8[]:b, RangeReader->:r, int64[]:energy, int64:first, int64:last, fixed int64[]:fine, int64:channels) never fails {
+    int64:i = first;
+    while (i < last) decreases (last - i) {
+        int64:n = fine[i];
+        int64:c = 0i64;
+        while ((c < channels) && (n > 0i64) && (n <= 8i64)) decreases (channels - c) {
+            int64:v = raw back_bits(b, r, n);
+            int64:k = i + (c * BAND_COUNT);
+            energy[k] = energy[k] + (((2i64 * v) + 1i64) << (23i64 - n)) - 8388608i64;
+            c = c + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// What is left at the end makes some of them finer still
+pub func:read_last_energies = NIL(fixed uint8[]:b, RangeReader->:r, int64[]:energy, int64:first, int64:last, fixed int64[]:fine, fixed int64[]:late, int64:bits, int64:channels) never fails {
+    int64:left = bits;
+    int64:round = 0i64;
+    while (round < 2i64) decreases (2i64 - round) {
+        int64:i = first;
+        while ((i < last) && (left >= channels)) decreases (last - i) {
+            if ((fine[i] < 8i64) && (fine[i] >= 0i64) && (late[i] == round)) {
+                int64:c = 0i64;
+                while (c < channels) decreases (channels - c) {
+                    int64:v = raw back_bits(b, r, 1i64);
+                    int64:k = i + (c * BAND_COUNT);
+                    energy[k] = energy[k] + (((2i64 * v) - 1i64) << (22i64 - fine[i]));
+                    left = left - 1i64;
+                    c = c + 1i64;
+                }
+            }
+            i = i + 1i64;
+        }
+        round = round + 1i64;
+    }
+    pass NIL;
+};
+
+// Whether a band is finer in time or in frequency than the frame
+pub func:read_resolutions = NIL(fixed uint8[]:b, RangeReader->:r, int64:first, int64:last, bool:short, int64[]:change, int64:lm) never fails {
+    int64:all = 8i64 * (r.stop - r.from);
+    int64:spent = raw bits_spent(r);
+    int64:rare = is (short) : 2i64 : 4i64;
+    bool:choice = ((lm > 0i64) && (spent + rare + 1i64 <= all));
+    if (choice) { all = all - 1i64; }
+    int64:now = 0i64;
+    int64:ever = 0i64;
+    int64:i = first;
+    while (i < last) decreases (last - i) {
+        if (spent + rare <= all) {
+            if (raw rare_bit(b, r, rare)) { now = 1i64 - now; }
+            spent = raw bits_spent(r);
+            ever = ever | now;
+        }
+        change[i] = now;
+        rare = is (short) : 4i64 : 5i64;
+        i = i + 1i64;
+    }
+    int64:row = (8i64 * lm) + (is (short) : 4i64 : 0i64);
+    if (choice && (TIME_FREQUENCY[row + ever] != TIME_FREQUENCY[row + 2i64 + ever])) { if (raw rare_bit(b, r, 1i64)) { row = row + 2i64; } }
+    i = first;
+    while (i < last) decreases (last - i) { change[i] = TIME_FREQUENCY[row + change[i]] => int64; i = i + 1i64; }
+    pass NIL;
+};
+
+// --- How many bits each band gets, in eighths of a bit
+pub struct:Shares = {
+    int64[21]:most; int64[21]:extra;            // more is of no use; and what the encoder has added
+    int64[21]:bits; int64[21]:fine; int64[21]:late;
+    int64:coded;                                // bands from here on have none
+    int64:joined;                               // from here on both channels have one direction
+    bool:apart;                                 // left and right have been coded by themselves
+    int64:left;
+};
+pub func:shares = Shares(int64:lm, int64:channels) never fails {
+    Shares:s = Shares{ most: [], extra: [], bits: [], fine: [], late: [], coded: 0i64, joined: 0i64, apart: false, left: 0i64 };
+    int64:i = 0i64;
+    while (i < BAND_COUNT) decreases (BAND_COUNT - i) {
+        s.most[i] = (((CACHE_CAPS[(BAND_COUNT * ((2i64 * lm) + channels - 1i64)) + i] => int64) + 64i64) * channels * ((raw width_of(i)) << lm)) >> 2i64;
+        i = i + 1i64;
+    }
+    pass s;
+};
+// Bits of a line of the table for a band
+func:planned = int64(int64:line, int64:band, int64:lm, int64:channels) never fails {
+    pass ((channels * (raw width_of(band)) * (ALLOCATION[(BAND_COUNT * line) + band] => int64)) << lm) >> 2i64;
+};
+pub func:share_bits = NIL(fixed uint8[]:b, RangeReader->:r, Shares->:s, int64:first, int64:last, int64:trim, int64:bits, int64:channels, int64:lm) never fails {
+    int64:all = raw higher64(bits, 0i64);
+    int64:floor_bits = channels << 3i64;
+    int64:skip_from = first;
+    int64:skip_bit = is (all >= 8i64) : 8i64 : 0i64;
+    all = all - skip_bit;
+    int64:joined_bits = 0i64;
+    int64:apart_bit = 0i64;
+    if (channels == 2i64) {
+        joined_bits = LOG2_PARTS[last - first] => int64;
+        if (joined_bits > all) { joined_bits = 0i64; }
+        else { all = all - joined_bits; apart_bit = is (all >= 8i64) : 8i64 : 0i64; all = all - apart_bit; }
+    }
+    int64[21]:least = [];
+    int64[21]:tilt = [];
+    int64:j = first;
+    while (j < last) decreases (last - j) {
+        int64:w = raw width_of(j);
+        least[j] = raw higher64(floor_bits, ((3i64 * w) << (lm + 3i64)) >> 4i64);
+        tilt[j] = ((channels * w * (trim - 5i64 - lm) * (last - j - 1i64)) << (lm + 3i64)) >> 6i64;
+        if ((w << lm) == 1i64) { tilt[j] = tilt[j] - floor_bits; }
+        j = j + 1i64;
+    }
+    // The last line of the table that isn't too much
+    int64:low = 1i64;
+    int64:high = 10i64;
+    while (low <= high) decreases (high - low + 1i64) {
+        int64:middle = (low + high) >> 1i64;
+        int64:sum = 0i64;
+        bool:done = false;
+        j = last - 1i64;
+        while (j >= first) decreases (j + 1i64) {
+            int64:v = raw planned(middle, j, lm, channels);
+            if (v > 0i64) { v = raw higher64(0i64, v + tilt[j]); }
+            v = v + s.extra[j];
+            if ((v >= least[j]) || done) { done = true; sum = sum + (raw lower64(v, s.most[j])); }
+            else if (v >= floor_bits) { sum = sum + floor_bits; }
+            j = j - 1i64;
+        }
+        if (sum > all) { high = middle - 1i64; } else { low = middle + 1i64; }
+    }
+    high = low;
+    low = low - 1i64;
+    int64[21]:one = [];
+    int64[21]:two = [];
+    j = first;
+    while (j < last) decreases (last - j) {
+        int64:v = raw planned(low, j, lm, channels);
+        int64:w = is (high >= 11i64) : s.most[j] : raw planned(raw lower64(high, 10i64), j, lm, channels);
+        if (v > 0i64) { v = raw higher64(0i64, v + tilt[j]); }
+        if (w > 0i64) { w = raw higher64(0i64, w + tilt[j]); }
+        if (low > 0i64) { v = v + s.extra[j]; }
+        w = w + s.extra[j];
+        if (s.extra[j] > 0i64) { skip_from = j; }
+        one[j] = v;
+        two[j] = raw higher64(0i64, w - v);
+        j = j + 1i64;
+    }
+    // Between this line and the next, in 1/64
+    low = 0i64;
+    high = 64i64;
+    int64:step = 0i64;
+    while (step < 6i64) decreases (6i64 - step) {
+        int64:middle = (low + high) >> 1i64;
+        int64:sum = 0i64;
+        bool:done = false;
+        j = last - 1i64;
+        while (j >= first) decreases (j + 1i64) {
+            int64:v = one[j] + ((middle * two[j]) >> 6i64);
+            if ((v >= least[j]) || done) { done = true; sum = sum + (raw lower64(v, s.most[j])); }
+            else if (v >= floor_bits) { sum = sum + floor_bits; }
+            j = j - 1i64;
+        }
+        if (sum > all) { high = middle; } else { low = middle; }
+        step = step + 1i64;
+    }
+    int64:sum = 0i64;
+    bool:done = false;
+    j = last - 1i64;
+    while (j >= first) decreases (j + 1i64) {
+        int64:v = one[j] + ((low * two[j]) >> 6i64);
+        if ((v < least[j]) && !done) { v = is (v >= floor_bits) : floor_bits : 0i64; } else { done = true; }
+        v = raw lower64(v, s.most[j]);
+        s.bits[j] = v;
+        sum = sum + v;
+        j = j - 1i64;
+    }
+    // Bands at the top may be left out, and their bits go to the others
+    int64:coded = last;
+    while (coded > first) decreases coded {
+        j = coded - 1i64;
+        if (j <= skip_from) { all = all + skip_bit; break; }
+        int64:left = all - sum;
+        int64:span = (BANDS[coded] => int64) - (BANDS[first] => int64);
+        int64:each = raw shared(left, span);
+        left = left - (span * each);
+        int64:more = raw higher64(left - ((BANDS[j] => int64) - (BANDS[first] => int64)), 0i64);
+        int64:v = s.bits[j] + (each * (raw width_of(j))) + more;
+        if (v >= (raw higher64(least[j], floor_bits + 8i64))) {
+            if (raw rare_bit(b, r, 1i64)) { break; }
+            sum = sum + 8i64;
+            v = v - 8i64;
+        }
+        sum = sum - (s.bits[j] + joined_bits);
+        if (joined_bits > 0i64) { joined_bits = LOG2_PARTS[j - first] => int64; }
+        sum = sum + joined_bits;
+        if (v >= floor_bits) { sum = sum + floor_bits; s.bits[j] = floor_bits; } else { s.bits[j] = 0i64; }
+        coded = coded - 1i64;
+    }
+    s.coded = coded;
+    s.joined = is (joined_bits > 0i64) : first + (raw even_number(b, r, coded + 1i64 - first)) : 0i64;
+    if (s.joined <= first) { all = all + apart_bit; apart_bit = 0i64; }
+    s.apart = is (apart_bit > 0i64) : raw rare_bit(b, r, 1i64) : false;
+    int64:left = all - sum;
+    int64:span = raw higher64((BANDS[coded] => int64) - (BANDS[first] => int64), 1i64);
+    int64:each = raw shared(left, span);
+    left = left - (span * each);
+    j = first;
+    while (j < coded) decreases (coded - j) {
+        int64:w = raw width_of(j);
+        int64:some = raw lower64(left, w);
+        s.bits[j] = s.bits[j] + (each * w) + some;
+        left = left - some;
+        j = j + 1i64;
+    }
+    drop split_fine(s, first, coded, channels, lm);
+    j = coded;
+    while (j < last) decreases (last - j) {
+        s.fine[j] = (s.bits[j] >> (channels - 1i64)) >> 3i64;
+        s.bits[j] = 0i64;
+        s.late[j] = is (s.fine[j] < 1i64) : 1i64 : 0i64;
+        j = j + 1i64;
+    }
+    pass NIL;
+};
+func:shared = int64(int64:v, int64:n) pure never fails { pass (is ((v > 0i64) && (n > 0i64)) : v / n : 0i64); };
+// What of the bits of a band goes to its energy
+func:split_fine = NIL(Shares->:s, int64:first, int64:coded, int64:channels, int64:lm) never fails {
+    int64:over_from_last = 0i64;
+    int64:j = first;
+    while (j < coded) decreases (coded - j) {
+        int64:n = (raw width_of(j)) << lm;
+        int64:bit = s.bits[j] + over_from_last;
+        int64:excess = 0i64;
+        if (n > 1i64) {
+            excess = raw higher64(bit - s.most[j], 0i64);
+            int64:v = bit - excess;
+            int64:den = (channels * n) + (is ((channels == 2i64) && (n > 2i64) && !s.apart && (j < s.joined)) : 1i64 : 0i64);
+            int64:size = den * ((LOG_WIDTH[j] => int64) + (lm << 3i64));
+            int64:offset = (size >> 1i64) - (den * 21i64);
+            if (n == 2i64) { offset = offset + ((den << 3i64) >> 2i64); }
+            if (v + offset < (den * 2i64) << 3i64) { offset = offset + (size >> 2i64); }
+            else if (v + offset < (den * 3i64) << 3i64) { offset = offset + (size >> 3i64); }
+            int64:f = (raw shared(raw higher64(0i64, v + offset + (den << 2i64)), den)) >> 3i64;
+            if (channels * f > (v >> 3i64)) { f = (v >> (channels - 1i64)) >> 3i64; }
+            f = raw lower64(f, 8i64);
+            s.fine[j] = f;
+            s.late[j] = is (f * (den << 3i64) >= v + offset) : 1i64 : 0i64;
+            s.bits[j] = v - ((channels * f) << 3i64);
+        }
+        else {
+            excess = raw higher64(0i64, bit - (channels << 3i64));
+            s.bits[j] = bit - excess;
+            s.fine[j] = 0i64;
+            s.late[j] = 1i64;
+        }
+        if (excess > 0i64) {
+            int64:more = raw lower64(excess >> (channels + 2i64), 8i64 - s.fine[j]);
+            s.fine[j] = s.fine[j] + more;
+            int64:cost = (more * channels) << 3i64;
+            s.late[j] = is (cost >= excess - over_from_last) : 1i64 : 0i64;
+            excess = excess - cost;
+        }
+        over_from_last = excess;
+        j = j + 1i64;
+    }
+    s.left = over_from_last;
+    pass NIL;
+};
+
+// --- Directions: a vector of whole numbers, whose sizes add up to the number of pulses, is one number
+fixed int64[15]:PVQ_ROW = [0i64, 176i64, 351i64, 525i64, 698i64, 870i64, 1041i64, 1131i64, 1178i64, 1207i64, 1226i64, 1240i64, 1248i64, 1254i64, 1257i64];
+func:ways = int64(int64:n, int64:k) pure never fails {
+    int64:low = raw lower64(n, k);
+    int64:at = (raw higher64(n, k)) + (is ((low >= 0i64) && (low < 15i64)) : PVQ_ROW[low] : 1272i64);
+    pass (is ((at >= 0i64) && (at < 1272i64)) : PVQ_U[at] : 4294967295i64);
+};
+// Puts the vector into `y`; the answer is the sum of its squares.
+func:read_vector = int64(fixed uint8[]:b, RangeReader->:r, int64:pulses, int64[]:y) never fails {
+    int64:n = y.len;
+    int64:k = pulses;
+    int64:i = raw even_number(b, r, raw lower64((raw ways(n, k)) + (raw ways(n, k + 1i64)), 4294967295i64));
+    int64:sum = 0i64;
+    int64:at = 0i64;
+    while (at < n) decreases (n - at) {
+        int64:left = n - at;
+        int64:half = raw ways(left, k + 1i64);
+        bool:minus = (i >= half);
+        if (minus) { i = i - half; }
+        int64:before = k;
+        int64:p = raw ways(left, k);
+        while ((p > i) && (k > 0i64)) decreases k { k = k - 1i64; p = raw ways(left, k); }
+        i = i - p;
+        int64:v = before - k;
+        y[at] = is (minus) : -v : v;
+        sum = sum + (v * v);
+        at = at + 1i64;
+    }
+    pass sum;
+};
+func:turn_pairs = NIL(int64[]:x, int64:stride, int64:c, int64:s) never fails {
+    int64:n = x.len;
+    int64:i = 0i64;
+    while (i < n - stride) decreases (n - i) {
+        int64:p = x[i];
+        int64:q = x[i + stride];
+        x[i + stride] = ((c * q) + (s * p) + 536870912i64) >> 30i64;
+        x[i] = ((c * p) - (s * q) + 536870912i64) >> 30i64;
+        i = i + 1i64;
+    }
+    i = n - (2i64 * stride) - 1i64;
+    while (i >= 0i64) decreases (i + 1i64) {
+        int64:p = x[i];
+        int64:q = x[i + stride];
+        x[i + stride] = ((c * q) + (s * p) + 536870912i64) >> 30i64;
+        x[i] = ((c * p) - (s * q) + 536870912i64) >> 30i64;
+        i = i - 1i64;
+    }
+    pass NIL;
+};
+// Few pulses would be heard as single tones: a turn spreads them over their neighbours
+fixed int64[4]:SPREADS = [0i64, 15i64, 10i64, 5i64];
+func:spread_out = NIL(int64[]:x, int64:blocks, int64:pulses, int64:spread) never fails {
+    int64:n = x.len;
+    if ((2i64 * pulses >= n) || (spread == 0i64) || (blocks < 1i64)) { pass NIL; }
+    int64:gain = (n << 30i64) / (n + (SPREADS[spread & 3i64] * pulses));
+    // An angle of up to an eighth of a turn: its sine and cosine
+    int64:a = ((((gain * gain) >> 31i64) * 1686629713i64) + 536870912i64) >> 30i64;
+    int64:aa = (a * a) >> 30i64;
+    int64:c = ONE_VALUE - ((aa * (536870912i64 - ((aa * (44739243i64 - ((aa * (1491308i64 - ((aa * (26631i64 - ((aa * 296i64) >> 30i64))) >> 30i64))) >> 30i64))) >> 30i64))) >> 30i64);
+    int64:s = (a * (ONE_VALUE - ((aa * (178956971i64 - ((aa * (8947849i64 - ((aa * (213044i64 - ((aa * (2959i64 - ((aa * 27i64) >> 30i64))) >> 30i64))) >> 30i64))) >> 30i64))) >> 30i64))) >> 30i64;
+    int64:wide = 0i64;
+    if (n >= 8i64 * blocks) { wide = 1i64; while (((wide * wide) + wide) * blocks + (blocks >> 2i64) < n) decreases (n - wide) { wide = wide + 1i64; } }
+    int64:part = n / blocks;
+    int64:i = 0i64;
+    while (i < blocks) decreases (blocks - i) {
+        if (wide > 0i64) { drop turn_pairs(x[(i * part)...((i + 1i64) * part)], wide, s, c); }
+        drop turn_pairs(x[(i * part)...((i + 1i64) * part)], 1i64, c, s);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Makes the sum of the squares gain^2
+pub func:set_size = NIL(int64[]:x, int64:gain) never fails {
+    int64:most = 0i64;
+    int64:i = 0i64;
+    while (i < x.len) decreases (x.len - i) { int64:v = x[i]; most = most | (is (v < 0i64) : -v : v); i = i + 1i64; }
+    if (most == 0i64) { pass NIL; }
+    int64:up = 27i64 - (raw bits_of_long(most));
+    int64:sum = 0i64;
+    i = 0i64;
+    while (i < x.len) decreases (x.len - i) {
+        int64:v = is (up >= 0i64) : x[i] << (raw higher64(up, 0i64)) : x[i] >> (raw higher64(-up, 0i64));
+        x[i] = v;
+        sum = sum + (v * v);
+        i = i + 1i64;
+    }
+    Inverse:n = raw over_root(sum);
+    int64:g = (n.m * gain) >> 31i64;
+    int64:down = raw higher64(n.down - 31i64, 1i64);
+    int64:half = 1i64 << (down - 1i64);
+    i = 0i64;
+    while (i < x.len) decreases (x.len - i) { x[i] = ((x[i] * g) + half) >> down; i = i + 1i64; }
+    pass NIL;
+};
+func:read_direction = int64(fixed uint8[]:b, RangeReader->:r, int64[]:x, int64:pulses, int64:spread, int64:blocks, int64:gain) never fails {
+    int64:sum = raw read_vector(b, r, pulses, x);
+    // Which of the blocks have something at all
+    int64:mask = 1i64;
+    if (blocks > 1i64) {
+        mask = 0i64;
+        int64:part = x.len / blocks;
+        int64:k = 0i64;
+        while (k < part * blocks) decreases ((part * blocks) - k) { if (x[k] != 0i64) { mask = mask | (1i64 << (k / part)); } k = k + 1i64; }
+    }
+    Inverse:n = raw over_root(sum);
+    int64:g = (n.m * gain) >> 31i64;
+    int64:down = raw higher64(n.down - 31i64, 0i64);
+    int64:half = (1i64 << down) >> 1i64;
+    int64:i = 0i64;
+    while (i < x.len) decreases (x.len - i) { x[i] = ((x[i] * g) + half) >> down; i = i + 1i64; }
+    drop spread_out(x, blocks, pulses, spread);
+    pass mask;
+};
+
+// --- A band: divided into halves until each can be read as one vector
+pub struct:BandReader = {
+    int64:seed;
+    int64:left;                                 // bits, in eighths
+    int64:spread; int64:band; int64:change; int64:joined;
+    bool:upright;                               // a channel is never the other one upside down
+};
+func:number_of_pulses = int64(int64:q) pure never fails { pass (is (q < 8i64) : q : (8i64 + (q & 7i64)) << (raw higher64((q >> 3i64) - 1i64, 0i64))); };
+func:cache_of = int64(int64:band, int64:lm) never fails { pass (raw higher64(CACHE_AT[((lm + 1i64) * BAND_COUNT) + band] => int64, 0i64)); };
+func:cost_of = int64(int64:at, int64:q) never fails { pass (is (q == 0i64) : 0i64 : (CACHE_BITS[at + q] => int64) + 1i64); };
+func:affordable = int64(int64:at, int64:bits) never fails {
+    int64:low = 0i64;
+    int64:high = CACHE_BITS[at] => int64;
+    int64:v = bits - 1i64;
+    int64:k = 0i64;
+    while (k < 6i64) decreases (6i64 - k) {
+        int64:middle = (low + high + 1i64) >> 1i64;
+        if ((CACHE_BITS[at + middle] => int64) >= v) { high = middle; } else { low = middle; }
+        k = k + 1i64;
+    }
+    pass (is (v - (is (low == 0i64) : -1i64 : CACHE_BITS[at + low] => int64) <= (CACHE_BITS[at + high] => int64) - v) : low : high);
+};
+fixed int64[8]:POWERS_Q14 = [16384i64, 17866i64, 19483i64, 21247i64, 23170i64, 25267i64, 27554i64, 30048i64];
+struct:Halves = { int64:bits; int64:first; int64:second; int64:tilt; int64:angle; int64:cost; int64:fill; bool:upside_down; };     // sizes of both, with 15 fractional bits
+func:exact_cosine = int64(int64:x) pure never fails {
+    int64:v = (4096i64 + (x * x)) >> 13i64;
+    pass 1i64 + (32767i64 - v) + (raw part15(v, -7651i64 + (raw part15(v, 8277i64 + (raw part15(-626i64, v))))));
+};
+func:exact_ratio = int64(int64:s, int64:c) pure never fails {
+    int64:ls = raw bits_of(s);
+    int64:lc = raw bits_of(c);
+    int64:x = s << (15i64 - ls);
+    int64:y = c << (15i64 - lc);
+    pass ((ls - lc) * 2048i64) + (raw part15(x, (raw part15(x, -2597i64)) + 7932i64)) - (raw part15(y, (raw part15(y, -2597i64)) + 7932i64));
+};
+// How the energy is divided between two halves of a band, or between middle and side
+func:read_halves = Halves(BandReader->:c, fixed uint8[]:b, RangeReader->:r, int64:n, int64:bits, int64:blocks, int64:blocks_before, int64:lm, bool:stereo, int64:fill) never fails {
+    int64:most = (LOG_WIDTH[c.band] => int64) + (lm * 8i64);
+    int64:offset = (most >> 1i64) - (is (stereo && (n == 2i64)) : 16i64 : 4i64);
+    int64:places = (2i64 * n) - (is (stereo && (n == 2i64)) : 2i64 : 1i64);
+    int64:q = raw lower64(raw lower64((bits + (places * offset)) / (raw higher64(places, 1i64)), bits - most - 32i64), 64i64);
+    int64:steps = 1i64;
+    if (q >= 4i64) { steps = (((POWERS_Q14[q & 7i64] >> (14i64 - (q >> 3i64))) + 1i64) >> 1i64) << 1i64; }
+    if (stereo && (c.band >= c.joined)) { steps = 1i64; }
+    int64:before = raw eighths_spent(r);
+    int64:angle = 0i64;
+    bool:upside_down = false;
+    if (steps != 1i64) {
+        int64:half = steps >> 1i64;
+        if (stereo && (n > 2i64)) {
+            // The first half of the angles is three times as likely
+            int64:all = (3i64 * (half + 1i64)) + half;
+            int64:v = raw look_at(r, all);
+            angle = is (v < 3i64 * (half + 1i64)) : v / 3i64 : half + 1i64 + (v - (3i64 * (half + 1i64)));
+            int64:low = is (angle <= half) : 3i64 * angle : (angle - 1i64 - half) + (3i64 * (half + 1i64));
+            drop took(b, r, low, low + (is (angle <= half) : 3i64 : 1i64), all);
+        }
+        else if ((blocks_before > 1i64) || stereo) { angle = raw even_number(b, r, steps + 1i64); }
+        else {
+            // The middle is the most likely
+            int64:all = (half + 1i64) * (half + 1i64);
+            int64:v = raw look_at(r, all);
+            int64:low = 0i64;
+            int64:size = 1i64;
+            if (v < (half * (half + 1i64)) >> 1i64) {
+                angle = ((raw whole_root((8i64 * v) + 1i64)) - 1i64) >> 1i64;
+                size = angle + 1i64;
+                low = (angle * (angle + 1i64)) >> 1i64;
+            }
+            else {
+                angle = ((2i64 * (steps + 1i64)) - (raw whole_root((8i64 * (all - v - 1i64)) + 1i64))) >> 1i64;
+                size = steps + 1i64 - angle;
+                low = all - (((steps + 1i64 - angle) * (steps + 2i64 - angle)) >> 1i64);
+            }
+            drop took(b, r, low, low + size, all);
+        }
+        angle = (angle * 16384i64) / steps;
+    }
+    else if (stereo) {
+        if ((bits > 16i64) && (c.left > 16i64)) { upside_down = raw rare_bit(b, r, 2i64); }
+        if (c.upright) { upside_down = false; }
+    }
+    Halves:h = Halves{ bits: 0i64, first: 32767i64, second: 0i64, tilt: -16384i64, angle: angle, cost: (raw eighths_spent(r)) - before, fill: fill, upside_down: upside_down };
+    h.bits = bits - h.cost;
+    int64:all_blocks = (1i64 << blocks) - 1i64;
+    if (angle == 0i64) { h.fill = fill & all_blocks; }
+    else if (angle >= 16384i64) { h.first = 0i64; h.second = 32767i64; h.tilt = 16384i64; h.fill = fill & (all_blocks << blocks); }
+    else {
+        h.first = raw exact_cosine(angle);
+        h.second = raw exact_cosine(16384i64 - angle);
+        h.tilt = raw part15((n - 1i64) << 7i64, raw exact_ratio(h.second, h.first));
+    }
+    pass h;
+};
+// Reads one vector into `x`, or two halves. `low` is what a lower band had: where there are no bits, it is heard once more. The answer has a bit for each block that isn't silent.
+func:read_part = int64(BandReader->:c, fixed uint8[]:b, RangeReader->:r, int64[]:x, int64:bits, int64:blocks, fixed int64[]:low, int64:lm, int64:gain, int64:fill) never fails {
+    int64:n = x.len;
+    int64:at = raw cache_of(c.band, lm);
+    if ((lm != -1i64) && (n > 2i64) && (bits > (CACHE_BITS[at + (CACHE_BITS[at] => int64)] => int64) + 12i64)) {
+        int64:half = n >> 1i64;
+        int64:l = lm - 1i64;
+        int64:f = is (blocks == 1i64) : (fill & 1i64) | (fill << 1i64) : fill;
+        int64:less = (blocks + 1i64) >> 1i64;
+        Halves:h = raw read_halves(c, b, r, half, bits, less, blocks, l, false, f);
+        int64:tilt = h.tilt;
+        if ((blocks > 1i64) && ((h.angle & 16383i64) != 0i64)) {
+            // What is loud hides what comes a little before it, and more of what comes after it
+            if (h.angle > 8192i64) { tilt = tilt - (tilt >> (4i64 - l)); } else { tilt = raw lower64(0i64, tilt + ((half << 3i64) >> (5i64 - l))); }
+        }
+        int64:first = raw higher64(0i64, raw lower64(h.bits, (h.bits - tilt) / 2i64));
+        int64:second = h.bits - first;
+        c.left = c.left - h.cost;
+        fixed int64[]:low1 = low[0i64...(raw lower64(half, low.len))];
+        fixed int64[]:low2 = low[(raw lower64(half, low.len))...low.len];
+        int64:g1 = ((gain * h.first) + 16384i64) >> 15i64;
+        int64:g2 = ((gain * h.second) + 16384i64) >> 15i64;
+        int64:before = c.left;
+        int64:mask = 0i64;
+        // Whichever has more goes first, and gives the other what it didn't use
+        if (first >= second) {
+            mask = raw read_part(c, b, r, x[0i64...half], first, less, low1, l, g1, h.fill);
+            int64:spare = first - (before - c.left);
+            if ((spare > 24i64) && (h.angle != 0i64)) { second = second + spare - 24i64; }
+            mask = mask | ((raw read_part(c, b, r, x[half...n], second, less, low2, l, g2, h.fill >> less)) << (blocks >> 1i64));
+        }
+        else {
+            mask = (raw read_part(c, b, r, x[half...n], second, less, low2, l, g2, h.fill >> less)) << (blocks >> 1i64);
+            int64:spare = second - (before - c.left);
+            if ((spare > 24i64) && (h.angle != 16384i64)) { first = first + spare - 24i64; }
+            mask = mask | (raw read_part(c, b, r, x[0i64...half], first, less, low1, l, g1, h.fill));
+        }
+        pass mask;
+    }
+    int64:q = raw affordable(at, bits);
+    int64:cost = raw cost_of(at, q);
+    c.left = c.left - cost;
+    while ((c.left < 0i64) && (q > 0i64)) decreases q {
+        c.left = c.left + cost;
+        q = q - 1i64;
+        cost = raw cost_of(at, q);
+        c.left = c.left - cost;
+    }
+    if (q != 0i64) { pass (raw read_direction(b, r, x, raw number_of_pulses(q), c.spread, blocks, gain)); }
+    int64:all_blocks = (1i64 << blocks) - 1i64;
+    int64:f = fill & all_blocks;
+    int64:i = 0i64;
+    if (f == 0i64) { while (i < n) decreases (n - i) { x[i] = 0i64; i = i + 1i64; } pass 0i64; }
+    if (low.len < n) {
+        while (i < n) decreases (n - i) { c.seed = raw shuffled(c.seed); x[i] = ((c.seed << 32i64) >> 52i64) << 12i64; i = i + 1i64; }
+        f = all_blocks;
+    }
+    else {
+        // 1/256 more or less, so that it isn't quite the same
+        while (i < n) decreases (n - i) { c.seed = raw shuffled(c.seed); x[i] = low[i] + (is ((c.seed & 32768i64) != 0i64) : 4194304i64 : -4194304i64); i = i + 1i64; }
+    }
+    drop set_size(x, gain);
+    pass f;
+};
+// Sums and differences of neighbours: finer in time, or in frequency
+func:haar = NIL(int64[]:x, int64:n, int64:stride) never fails {
+    int64:half = n >> 1i64;
+    int64:i = 0i64;
+    while (i < stride) decreases (stride - i) {
+        int64:j = 0i64;
+        int64:p = i;
+        while (j < half) decreases (half - j) {
+            int64:u = x[p] * 47453133i64;
+            int64:v = x[p + stride] * 47453133i64;
+            x[p] = (u + v + 33554432i64) >> 26i64;
+            x[p + stride] = (u - v + 33554432i64) >> 26i64;
+            p = p + (2i64 * stride);
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Values of short blocks take turns, and become block by block; and back
+func:sort_blocks = NIL(int64[]:x, int64:n, int64:stride, bool:by_frequency, bool:back) never fails {
+    int64[176]:t = [];
+    int64:i = 0i64;
+    while (i < stride) decreases (stride - i) {
+        int64:to = n * (is (by_frequency) : ORDER[stride - 2i64 + i] => int64 : i);
+        int64:j = 0i64;
+        while (j < n) decreases (n - j) {
+            if (back) { t[(j * stride) + i] = x[to + j]; } else { t[to + j] = x[(j * stride) + i]; }
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < n * stride) decreases ((n * stride) - i) { x[i] = t[i]; i = i + 1i64; }
+    pass NIL;
+};
+fixed int64[16]:HALF_AS_MANY = [0i64, 1i64, 1i64, 1i64, 2i64, 3i64, 3i64, 3i64, 2i64, 3i64, 3i64, 3i64, 2i64, 3i64, 3i64, 3i64];
+fixed int64[16]:TWICE_AS_MANY = [0i64, 3i64, 12i64, 15i64, 48i64, 51i64, 60i64, 63i64, 192i64, 195i64, 204i64, 207i64, 240i64, 243i64, 252i64, 255i64];
+// One frequency: only its sign
+func:read_sign = NIL(BandReader->:c, fixed uint8[]:b, RangeReader->:r, int64[]:x) never fails {
+    int64:v = ONE_VALUE;
+    if (c.left >= 8i64) { if ((raw back_bits(b, r, 1i64)) == 1i64) { v = -v; } c.left = c.left - 8i64; }
+    x[0i64] = v;
+    pass NIL;
+};
+// `low` is changed, and may be empty; so may `out`, where the band goes for others above it.
+func:read_band = int64(BandReader->:c, fixed uint8[]:b, RangeReader->:r, int64[]:x, int64:bits, int64:blocks, int64[]:low, int64:lm, int64[]:out, int64:gain, int64:fill) never fails {
+    int64:n = x.len;
+    if (n == 1i64) { drop read_sign(c, b, r, x); if (out.len > 0i64) { out[0i64] = x[0i64]; } pass 1i64; }
+    int64:change = c.change;
+    int64:part = n / (raw higher64(blocks, 1i64));
+    bool:long = (blocks == 1i64);
+    int64:joined = raw higher64(change, 0i64);
+    int64:f = fill;
+    int64:many = blocks;
+    int64:k = 0i64;
+    while (k < joined) decreases (joined - k) {
+        if (low.len > 0i64) { drop haar(low, n >> k, 1i64 << k); }
+        f = HALF_AS_MANY[f & 15i64] | (HALF_AS_MANY[(f >> 4i64) & 15i64] << 2i64);
+        k = k + 1i64;
+    }
+    many = many >> joined;
+    part = part << joined;
+    int64:divided = 0i64;
+    while (((part & 1i64) == 0i64) && (change < 0i64)) decreases (-change) {
+        if (low.len > 0i64) { drop haar(low, part, many); }
+        f = f | (f << many);
+        many = many << 1i64;
+        part = part >> 1i64;
+        divided = divided + 1i64;
+        change = change + 1i64;
+    }
+    if ((many > 1i64) && (low.len > 0i64)) { drop sort_blocks(low, part >> joined, many << joined, long, false); }
+    int64:mask = raw read_part(c, b, r, x, bits, many, low, lm, gain, f);
+    if (many > 1i64) { drop sort_blocks(x, part >> joined, many << joined, long, true); }
+    k = 0i64;
+    while (k < divided) decreases (divided - k) {
+        many = many >> 1i64;
+        part = part << 1i64;
+        mask = mask | (mask >> many);
+        drop haar(x, part, many);
+        k = k + 1i64;
+    }
+    k = 0i64;
+    while (k < joined) decreases (joined - k) { mask = TWICE_AS_MANY[mask & 15i64]; drop haar(x, n >> k, 1i64 << k); k = k + 1i64; }
+    many = many << joined;
+    if (out.len >= n) {
+        // As loud as noise with values of one
+        int64:root = raw whole_root(n << 40i64);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { out[i] = ((x[i] * root) + 524288i64) >> 20i64; i = i + 1i64; }
+    }
+    pass mask & ((1i64 << many) - 1i64);
+};
+func:product_of = int64(fixed int64[]:x, fixed int64[]:y) never fails {
+    int64:sum = 0i64;
+    int64:n = raw lower64(x.len, y.len);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { sum = sum + ((x[i] * y[i]) >> 8i64); i = i + 1i64; }
+    pass sum;
+};
+// Middle and side become left and right. The side has its size already, the middle has 1
+func:left_right = NIL(int64[]:x, int64[]:y, int64:middle) never fails {
+    int64:both = ((raw product_of(x, y)) >> 22i64) * middle >> 15i64;
+    int64:side = (raw product_of(y, y)) >> 22i64;
+    int64:m = middle << 15i64;
+    int64:sum = ((m * m) >> 30i64) + side;
+    int64:el = sum - (2i64 * both);
+    int64:er = sum + (2i64 * both);
+    int64:i = 0i64;
+    if ((el < 644245i64) || (er < 644245i64)) { while (i < x.len) decreases (x.len - i) { y[i] = x[i]; i = i + 1i64; } pass NIL; }
+    Inverse:l = raw over_root(el);
+    Inverse:r = raw over_root(er);
+    while (i < x.len) decreases (x.len - i) {
+        int64:p = (x[i] * middle) >> 15i64;
+        int64:q = y[i];
+        x[i] = (((p - q) >> 2i64) * l.m) >> (raw higher64(l.down - 17i64, 0i64));
+        y[i] = (((p + q) >> 2i64) * r.m) >> (raw higher64(r.down - 17i64, 0i64));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:read_both = int64(BandReader->:c, fixed uint8[]:b, RangeReader->:r, int64[]:x, int64[]:y, int64:bits, int64:blocks, int64[]:low, int64:lm, int64[]:out, int64:fill) never fails {
+    int64:n = x.len;
+    int64[1]:none = [];
+    if (n == 1i64) { drop read_sign(c, b, r, x); drop read_sign(c, b, r, y); if (out.len > 0i64) { out[0i64] = x[0i64]; } pass 1i64; }
+    Halves:h = raw read_halves(c, b, r, n, bits, blocks, blocks, lm, true, fill);
+    int64:mask = 0i64;
+    int64:i = 0i64;
+    if (n == 2i64) {
+        // The side is at a right angle to the middle
+        int64:sign_bit = is ((h.angle != 0i64) && (h.angle != 16384i64)) : 8i64 : 0i64;
+        bool:side_first = (h.angle > 8192i64);
+        c.left = c.left - (h.cost + sign_bit);
+        int64:sign = 1i64;
+        if (sign_bit > 0i64) { if ((raw back_bits(b, r, 1i64)) == 1i64) { sign = -1i64; } }
+        if (side_first) {
+            mask = raw read_band(c, b, r, y, h.bits - sign_bit, blocks, low, lm, out, ONE_VALUE, fill);
+            x[0i64] = -(sign * y[1i64]);
+            x[1i64] = sign * y[0i64];
+        }
+        else {
+            mask = raw read_band(c, b, r, x, h.bits - sign_bit, blocks, low, lm, out, ONE_VALUE, fill);
+            y[0i64] = -(sign * x[1i64]);
+            y[1i64] = sign * x[0i64];
+        }
+        while (i < 2i64) decreases (2i64 - i) {
+            int64:p = (x[i] * h.first) >> 15i64;
+            int64:q = (y[i] * h.second) >> 15i64;
+            x[i] = p - q;
+            y[i] = p + q;
+            i = i + 1i64;
+        }
+    }
+    else {
+        int64:first = raw higher64(0i64, raw lower64(h.bits, (h.bits - h.tilt) / 2i64));
+        int64:second = h.bits - first;
+        c.left = c.left - h.cost;
+        int64:before = c.left;
+        int64:g = h.second << 15i64;
+        if (first >= second) {
+            mask = raw read_band(c, b, r, x, first, blocks, low, lm, out, ONE_VALUE, h.fill);
+            int64:spare = first - (before - c.left);
+            if ((spare > 24i64) && (h.angle != 0i64)) { second = second + spare - 24i64; }
+            mask = mask | (raw read_band(c, b, r, y, second, blocks, none[0i64...0i64], lm, none[1i64...1i64], g, h.fill >> blocks));
+        }
+        else {
+            mask = raw read_band(c, b, r, y, second, blocks, none[0i64...0i64], lm, none[1i64...1i64], g, h.fill >> blocks);
+            int64:spare = second - (before - c.left);
+            if ((spare > 24i64) && (h.angle != 16384i64)) { first = first + spare - 24i64; }
+            mask = mask | (raw read_band(c, b, r, x, first, blocks, low, lm, out, ONE_VALUE, h.fill));
+        }
+        drop left_right(x, y, h.first);
+    }
+    if (h.upside_down) { i = 0i64; while (i < n) decreases (n - i) { y[i] = -y[i]; i = i + 1i64; } }
+    pass mask;
+};
+
+func:copy_part = NIL(fixed int64[]:from, int64[]:to) never fails { int64:i = 0i64; while ((i < from.len) && (i < to.len)) decreases (from.len - i) { to[i] = from[i]; i = i + 1i64; } pass NIL; };
+// All bands: `x` and `y` get the values of both channels, `heard1` and `heard2` are room for 640 of the bands below each one, from the first one on, `masks` for each band and channel which of the short blocks have something.
+pub func:read_bands = NIL(BandReader->:c, fixed uint8[]:b, RangeReader->:r, Shares->:s, int64:first, int64:last, int64[]:heard1, int64[]:heard2, int64[]:x, int64[]:y, int64[]:masks, bool:short, fixed int64[]:changes, int64:bits, int64:channels, int64:lm) never fails {
+    int64[176]:low1 = [];
+    int64[176]:low2 = [];
+    int64[1]:none = [];
+    int64:blocks = is (short) : 1i64 << lm : 1i64;
+    int64:base = raw band_at(first, lm);
+    int64:balance = s.left;
+    int64:from_band = 0i64;
+    bool:news = true;
+    bool:apart = s.apart;
+    int64:i = first;
+    while (i < last) decreases (last - i) {
+        c.band = i;
+        int64:here = raw band_at(i, lm);
+        int64:n = (raw band_at(i + 1i64, lm)) - here;
+        int64:spent = raw eighths_spent(r);
+        if (i != first) { balance = balance - spent; }
+        c.left = bits - spent - 1i64;
+        int64:v = 0i64;
+        if (i < s.coded) { v = raw higher64(0i64, raw lower64(16383i64, raw lower64(c.left + 1i64, s.bits[i] + (balance / (raw between64(s.coded - i, 1i64, 3i64)))))); }
+        if (((here - n >= base) || (i == first + 1i64)) && (news || (from_band == 0i64))) { from_band = i; }
+        if (i == first + 1i64) {
+            // In a frame that has speech below, the second band may be wider than the first: some of it is heard twice
+            int64:w1 = (raw band_at(first + 1i64, lm)) - base;
+            int64:w2 = (raw band_at(first + 2i64, lm)) - base - w1;
+            int64:k = 0i64;
+            while (k < w2 - w1) decreases (w2 - w1 - k) { heard1[w1 + k] = heard1[(2i64 * w1) - w2 + k]; if (apart) { heard2[w1 + k] = heard2[(2i64 * w1) - w2 + k]; } k = k + 1i64; }
+        }
+        c.change = changes[i];
+        int64:low_n = 0i64;
+        int64:low_at = 0i64;
+        int64:mask1 = (1i64 << blocks) - 1i64;
+        int64:mask2 = mask1;
+        if ((from_band != 0i64) && ((c.spread != 3i64) || (blocks > 1i64) || (c.change < 0i64))) {
+            low_at = raw higher64(0i64, (raw band_at(from_band, lm)) - base - n);
+            low_n = n;
+            int64:fold = from_band - 1i64;
+            while ((fold > 0i64) && ((raw band_at(fold, lm)) > low_at + base)) decreases fold { fold = fold - 1i64; }
+            int64:to = from_band;
+            while ((to < i) && ((raw band_at(to, lm)) < low_at + base + n)) decreases (i - to) { to = to + 1i64; }
+            mask1 = 0i64;
+            mask2 = 0i64;
+            while (fold < to) decreases (to - fold) { mask1 = mask1 | masks[fold * channels]; mask2 = mask2 | masks[(fold * channels) + channels - 1i64]; fold = fold + 1i64; }
+        }
+        if (apart && (i == s.joined)) {
+            apart = false;
+            int64:k = 0i64;
+            while (k < here - base) decreases (here - base - k) { heard1[k] = (heard1[k] + heard2[k]) >> 1i64; k = k + 1i64; }
+        }
+        if (low_n > 0i64) { drop copy_part(heard1[low_at...(low_at + n)], low1[0i64...n]); if (apart) { drop copy_part(heard2[low_at...(low_at + n)], low2[0i64...n]); } }
+        int64:out_n = is ((i == last - 1i64) || (here - base + n > 640i64)) : 0i64 : n;
+        int64:out_at = is (out_n == 0i64) : 0i64 : here - base;
+        if (apart) {
+            mask1 = raw read_band(c, b, r, x[here...(here + n)], v / 2i64, blocks, low1[0i64...low_n], lm, heard1[out_at...(out_at + out_n)], ONE_VALUE, mask1);
+            mask2 = raw read_band(c, b, r, y[here...(here + n)], v / 2i64, blocks, low2[0i64...low_n], lm, heard2[out_at...(out_at + out_n)], ONE_VALUE, mask2);
+        }
+        else {
+            if (channels == 2i64) { mask1 = raw read_both(c, b, r, x[here...(here + n)], y[here...(here + n)], v, blocks, low1[0i64...low_n], lm, heard1[out_at...(out_at + out_n)], mask1 | mask2); }
+            else { mask1 = raw read_band(c, b, r, x[here...(here + n)], v, blocks, low1[0i64...low_n], lm, heard1[out_at...(out_at + out_n)], ONE_VALUE, mask1 | mask2); }
+            mask2 = mask1;
+        }
+        masks[i * channels] = mask1 & 255i64;
+        masks[(i * channels) + channels - 1i64] = mask2 & 255i64;
+        balance = balance + s.bits[i] + spent;
+        news = (v > n << 3i64);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// A short block that got nothing would be a hole in the sound: a little noise, as loud as it was lately
+pub func:fill_band = NIL(int64[]:x, fixed int64[]:masks, int64:i, int64:channel, int64:channels, int64:lm, fixed int64[]:energy, fixed int64[]:one_ago, fixed int64[]:two_ago, Shares->:s, int64->:seed) never fails {
+    int64:w = raw width_of(i);
+    int64:depth = ((1i64 + s.bits[i]) / (raw higher64(w, 1i64))) >> lm;
+    int64:at = i + (channel * BAND_COUNT);
+    int64:p = one_ago[at];
+    int64:q = two_ago[at];
+    if (channels == 1i64) { p = raw higher64(p, one_ago[i + BAND_COUNT]); q = raw higher64(q, two_ago[i + BAND_COUNT]); }
+    int64:up = raw higher64(0i64, energy[at] - (raw lower64(p, q)));
+    int64:v = 2i64 * (raw one_over_power(up));
+    if (lm == 3i64) { v = (v * 1518500250i64) >> 30i64; }
+    v = raw lower64(v, (raw one_over_power(depth * 2097152i64)) >> 1i64);
+    Inverse:n = raw over_root(w << lm);
+    v = (v * n.m) >> n.down;
+    int64:from = raw band_at(i, lm);
+    int64:k = 0i64;
+    bool:some = false;
+    while (k < (1i64 << lm)) decreases ((1i64 << lm) - k) {
+        if (((masks[(i * channels) + channel] >> k) & 1i64) == 0i64) {
+            int64:j = 0i64;
+            while (j < w) decreases (w - j) {
+                <-seed = raw shuffled(<-seed);
+                x[from + (j << lm) + k] = is (((<-seed) & 32768i64) != 0i64) : v : -v;
+                j = j + 1i64;
+            }
+            some = true;
+        }
+        k = k + 1i64;
+    }
+    if (some) { drop set_size(x[from...(from + (w << lm))], ONE_VALUE); }
+    pass NIL;
+};

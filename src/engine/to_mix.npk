@@ -1,0 +1,22 @@
+mod:to_mix;
+
+// Whatever has been decoded becomes what the mixer wants: two channels, at its rate.
+use "../contracts/audio_types.npk".*;
+use "../dsp/channels.npk".*;
+use "../dsp/resampler.npk".*;
+
+pub struct:ToMix = { TwoOf:two; Resampler:rate; List<int32>:half; int64:from; int64:to; int64:taken; };
+pub func:to_mix = ToMix(Speakers->:speakers, int64:from, int64:to) never fails {
+    pass ToMix{ two: raw two_of(speakers), rate: raw new_resampler(from, to, 2i64), half: raw list_init::<int32>(8192i64), from: from, to: to, taken: 0i64 };
+};
+pub func:add_to_mix = NIL(ToMix->:t, fixed int32[]:samples, List<int32>->:out) never fails {
+    t.taken = t.taken + (samples.len / t.two.count);
+    if (t.from == t.to) { drop to_two(@t.two, samples, out); pass NIL; }
+    drop list_clear(@t.half);
+    drop to_two(@t.two, samples, @t.half);
+    drop resample(@t.rate, t.half[0i64...t.half.count], out);
+    pass NIL;
+};
+// Which of the samples that it makes belongs to the next one that it takes: some are still inside
+pub func:mix_place = int64(ToMix->:t) never fails { pass ((((t.taken => int128) * (t.to => int128)) / (t.from => int128)) =>! int64); };
+pub func:finish_mix = NIL(ToMix->:t, List<int32>->:out) never fails { if (t.from != t.to) { drop finish_resampling(@t.rate, out); } pass NIL; };

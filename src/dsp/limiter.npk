@@ -1,0 +1,101 @@
+mod:limiter;
+
+// What comes last: nothing that a loudspeaker gets is louder than the ceiling, also between two samples. It looks 64 samples ahead, so that it is quieter before something loud comes, without a click, and gets louder
+// again slowly. Peaks are those of a copy with four times as many samples, made as ITU-R BS.1770 says (annex 2).
+use "../contracts/audio_types.npk".*;
+use "./fixed_math.npk".{gain_of_db};
+
+pub fixed int64:LIMITER_DELAY = 68i64;          // samples: how much later everything comes out
+fixed int64:AHEAD = 64i64;                      // a power of 2
+fixed int64:PEAK_TAPS = 12i64;
+
+// 48 weights, one row for each of the four places, with 26 fractional bits
+fixed int64[48]:PEAK_WEIGHTS = [
+    114688i64, 737280i64, -1318912i64, 2228224i64, -3989504i64, 9216000i64, 65241088i64, -6864896i64, 3194880i64, -1785856i64, 999424i64, -557056i64,
+    -1957888i64, 1966080i64, -3473408i64, 5980160i64, -11173888i64, 31211520i64, 52330496i64, -13443072i64, 6815744i64, -3907584i64, 2220032i64, -1269760i64,
+    -1269760i64, 2220032i64, -3907584i64, 6815744i64, -13443072i64, 52330496i64, 31211520i64, -11173888i64, 5980160i64, -3473408i64, 1966080i64, -1957888i64,
+    -557056i64, 999424i64, -1785856i64, 3194880i64, -6864896i64, 65241088i64, 9216000i64, -3989504i64, 2228224i64, -1318912i64, 737280i64, 114688i64];
+
+pub struct:Limiter = {
+    int64:ceiling;                              // Q30
+    int64:back;                                 // how much of what is missing comes back with each sample, of 2^30
+    int64[128]:late_left; int64[128]:late_right;                // samples that are on their way
+    int64[64]:queue; int64[64]:since; int64:head; int64:tail;    // the least of these: gains that get larger, and when they were
+    int64[64]:smooth; int64:sum;                // the last 64 of these, slowly released, and their sum
+    int64:now;                                  // samples so far
+    int64:free;                                 // the released gain
+    int64:least;                                // the least gain since somebody asked
+    int64:soft; int64:loud_until;               // samples below `soft` have no peak above the ceiling: a row of weights adds up to 2.03 at most
+};
+pub func:new_limiter = Limiter(int64:rate, int64:ceiling_db_q16) never fails {
+    Limiter:l = Limiter{ ceiling: raw between64(raw gain_of_db(ceiling_db_q16), 1048576i64, ONE_Q30), back: 0i64, late_left: [], late_right: [], queue: [], since: [], head: 0i64, tail: 0i64, smooth: [],
+                         sum: AHEAD * ONE_Q30, now: 0i64, free: ONE_Q30, least: ONE_Q30, soft: 0i64, loud_until: 0i64 };
+    l.soft = (l.ceiling * 10i64) / 21i64;
+    // A tenth of a second to come back by 63 %
+    int64:r = raw between64(rate, 1000i64, 1048575i64);
+    l.back = (ONE_Q30 * 10i64) / r;
+    int64:i = 0i64;
+    while (i < AHEAD) decreases (AHEAD - i) { l.smooth[i] = ONE_Q30; i = i + 1i64; }
+    pass l;
+};
+func:peak_of = int64(int64[128]->:x, int64:now) never fails {
+    int64:most = 0i64;
+    int64:p = 0i64;
+    while (p < 4i64) decreases (4i64 - p) {
+        int64:sum = 0i64;
+        int64:k = 0i64;
+        while (k < PEAK_TAPS) decreases (PEAK_TAPS - k) { sum = sum + ((<-x)[(now - k) & 127i64] * PEAK_WEIGHTS[(PEAK_TAPS * p) + k]); k = k + 1i64; }
+        int64:v = sum >> 26i64;
+        if (v < 0i64) { v = -v; }
+        if (v > most) { most = v; }
+        p = p + 1i64;
+    }
+    pass most;
+};
+// Two samples in, of any size up to 2^36, and two out that came in LIMITER_DELAY samples ago. A peak that is found with sample n lies between the samples n - 6 and n - 5.
+#[derive(Copy)]
+pub struct:TwoSamples = { int64:left; int64:right; };
+pub func:limited = TwoSamples(Limiter->:l, int64:left, int64:right) never fails {
+    int64:n = l.now;
+    l.now = (n + 1i64) & 4611686018427387903i64;
+    l.late_left[n & 127i64] = raw between64(left, -68719476736i64, 68719476736i64);
+    l.late_right[n & 127i64] = raw between64(right, -68719476736i64, 68719476736i64);
+    // The peak around the sample that came six before, and what it needs
+    int64:need = ONE_Q30;
+    if ((raw size_at(@l.late_left, @l.late_right, n)) > l.soft) { l.loud_until = n + PEAK_TAPS; }
+    if (n < l.loud_until) {
+        int64:peak = raw higher64(raw peak_of(@l.late_left, n), raw peak_of(@l.late_right, n));
+        int64:own = raw size_at(@l.late_left, @l.late_right, n - 6i64);
+        peak = raw higher64(peak, own);
+        if (peak > l.ceiling) { need = (l.ceiling << 30i64) / (raw higher64(peak, 1i64)); }
+    }
+    // The least of the last 64
+    int64:turns = 0i64;
+    while ((l.tail > l.head) && (turns < AHEAD)) decreases (AHEAD - turns) {
+        if (l.queue[(l.tail - 1i64) & 63i64] < need) { break; }
+        l.tail = l.tail - 1i64;
+        turns = turns + 1i64;
+    }
+    if (l.tail - l.head >= AHEAD) { l.head = l.head + 1i64; }
+    l.queue[l.tail & 63i64] = need;
+    l.since[l.tail & 63i64] = n;
+    l.tail = l.tail + 1i64;
+    if (l.since[l.head & 63i64] <= n - AHEAD) { l.head = l.head + 1i64; }
+    int64:least = l.queue[l.head & 63i64];
+    // Down at once, up slowly; and then the mean of 64, which goes down along a line that is at its lowest when the peak comes out
+    l.free = raw lower64(least, l.free + ((((ONE_Q30 - l.free) * l.back) >> 30i64) + 1i64));
+    int64:at = n & 63i64;
+    l.sum = l.sum - l.smooth[at] + l.free;
+    l.smooth[at] = l.free;
+    int64:gain = raw lower64(l.sum >> 6i64, ONE_Q30);
+    l.least = raw lower64(l.least, gain);
+    int64:out = n - LIMITER_DELAY;
+    int64:a = l.late_left[out & 127i64];
+    int64:b = l.late_right[out & 127i64];
+    pass TwoSamples{ left: raw between64((a * (gain >> 4i64)) >> 26i64, -l.ceiling, l.ceiling), right: raw between64((b * (gain >> 4i64)) >> 26i64, -l.ceiling, l.ceiling) };
+};
+func:size_at = int64(int64[128]->:x, int64[128]->:y, int64:n) never fails {
+    int64:a = (<-x)[n & 127i64];
+    int64:b = (<-y)[n & 127i64];
+    pass (raw higher64(is (a < 0i64) : -a : a, is (b < 0i64) : -b : b));
+};

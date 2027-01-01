@@ -1,0 +1,84 @@
+mod:wp20_ogg;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/codecs/ogg.npk".*;
+use "../src/codecs/opus_file.npk".*;
+use "../src/codecs/opus_streams.npk".*;
+use "../src/dsp/channels.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// Each case is an Ogg file. n[0] is 0 to read all of it; 1 to read n[2] samples from n[1] on, and then those from n[3] on; 2 for all of it with two channels; 3 for the comment whose name has n[1] bytes and stands before
+// the file. The answer: a status, channels, samples of each, and what opus_tell says; then the samples.
+func:packets = NIL(OpusFile->:f, fixed uint8[]:b, int64:n, List<int32>->:out) never fails {
+    int64:stop = (<-out).count + (n * f.channels);
+    int64:left = 1000000i64;
+    while (((<-out).count < stop) && (left > 0i64)) decreases left { if ((raw opus_read(f, b, out)) == AudioStatus.End) { pass NIL; } left = left - 1i64; }
+    drop list_truncate(out, raw lower64(stop, (<-out).count));
+    pass NIL;
+};
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    List<int32>:out = raw list_init::<int32>(65536i64);
+    List<int32>:two = raw list_init::<int32>(65536i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:v = b[c.from...c.to];
+        o.n = 0i64;
+        drop list_clear(@out);
+        drop list_clear(@two);
+        int64:name = is (c.n[0i64] == 3i64) : c.n[1i64] : 0i64;
+        fixed uint8[]:g = v[name...v.len];
+        OpusFile:f = raw opus_open(g);
+        int64:tell = 0i64;
+        if (c.n[0i64] == 3i64) {
+            CommentAt:k = raw find_comment(f.tags[0i64...f.tags.count], v[0i64...name], 0i64);
+            drop answer(f.status =>! int64, k.from, f.tags.count, 0i64, f.tags[(raw higher64(k.from, 0i64))...(raw higher64(k.stop, 0i64))]);
+            continue;
+        }
+        if (c.n[0i64] == 1i64) {
+            drop opus_go(@f, c.n[1i64]);
+            tell = raw opus_tell(@f);
+            drop packets(@f, g, c.n[2i64], @out);
+            drop opus_go(@f, c.n[3i64]);
+            drop packets(@f, g, c.n[2i64], @out);
+        }
+        else { drop packets(@f, g, 1000000000000i64, @out); tell = raw opus_tell(@f); }
+        if (c.n[0i64] == 2i64) {
+            OpusHead:h = f.streams.head;
+            Speakers:s = raw opus_speakers(@h);
+            TwoOf:t = raw two_of(@s);
+            drop to_two(@t, out[0i64...out.count], @two);
+        }
+        int64:i = 0i64;
+        if (c.n[0i64] == 2i64) { while (i < two.count) decreases (two.count - i) { drop put32(@o, two[i] => int64); i = i + 1i64; } }
+        else { while (i < out.count) decreases (out.count - i) { drop put32(@o, out[i] => int64); i = i + 1i64; } }
+        drop answer(f.status =>! int64, f.channels, f.frames, tell, o.bytes[0i64...o.n]);
+    }
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) { if (argv.len > 1i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); } exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,123 @@
+mod:wp01_shared;
+
+use "../src/contracts/audio_types.npk".*;
+use "../src/contracts/shared.npk".*;
+use "../src/engine/engine_memory.npk".*;
+use "../tools/files.npk".*;
+
+// Two threads and the rings between them, for a million words; and a clock page that one of them writes while the other reads. Then sides that don't play by the rules, and what stands at the edges.
+fixed Duration:LONG = Duration{ ns: 20000000000i64 };
+fixed int64:MANY = 1000000i64;
+func:ring_of = Ring(Shared:s) never fails { pass Ring{ s: s, head: 0i64, tail: 8i64, from: 64i64, size: 128i64 }; };
+thread async func:writer = NIL(Shared:s) joins LONG {
+    Ring:r = raw ring_of(s);
+    int64:i = 0i64;
+    int64[5]:w = [];
+    while (i < MANY) unbounded {
+        int64:n = 1i64 + (i % 5i64);
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) { w[k] = (i + k) * 7i64; k = k + 1i64; }
+        if (raw ring_put(@r, w[0i64...n])) { i = i + n; }
+        ClockPage:c = ClockPage{ ns: i, written: 3i64 * i, waiting: i & 1023i64, rate: 48000i64 + (i & 7i64) };
+        drop tell_clock(s, 32i64, @c);
+    }
+    pass NIL;
+};
+// Rings a bell a thousand times
+thread async func:ringer = NIL(Shared:s) joins LONG {
+    int64:i = 0i64;
+    while (i < 1000i64) decreases (1000i64 - i) { drop tell_change(s, 48i64); i = i + 1i64; if (i % 100i64 == 0i64) { drop rest(1000000i64); } }
+    pass NIL;
+};
+async func:main = int32(cstring[]:_~argv) {
+    Shared:s = raw share(1024i64);
+    int64:bad = 0i64;
+    int64:pages = 0i64;
+    {
+        drop writer(s);
+        Ring:r = raw ring_of(s);
+        int64:at = 0i64;
+        int64[9]:w = [];
+        int64:last = 0i64;
+        while (at < MANY) unbounded {
+            int64:n = raw ring_take(@r, w[0i64...(1i64 + (at % 9i64))]);
+            int64:i = 0i64;
+            while (i < n) decreases (n - i) { if (w[i] != at * 7i64) { bad = bad + 1i64; } at = at + 1i64; i = i + 1i64; }
+            ClockRead:c = raw read_clock(s, 32i64);
+            if (c.good) {
+                pages = pages + 1i64;
+                // Whole, or not at all
+                if ((c.page.written != 3i64 * c.page.ns) || (c.page.waiting != (c.page.ns & 1023i64)) || (c.page.rate != 48000i64 + (c.page.ns & 7i64)) || (c.page.ns < last)) { bad = bad + 1000000i64; }
+                last = c.page.ns;
+            }
+        }
+    }
+    int64:bells = 0i64;
+    {
+        drop ringer(s);
+        int64:turns = 0i64;
+        while ((bells < 1000i64) && (turns < 100000i64)) decreases (100000i64 - turns) { drop wait_for_change(s, 48i64, bells, 5000000000i64); bells = raw get(s, 48i64); turns = turns + 1i64; }
+    }
+    // Nobody rings: it doesn't wait for ever
+    int64:began = mono_now();
+    drop wait_for_change(s, 48i64, bells, 20000000i64);
+    int64:waited = mono_now() - began;
+    if ((waited < 15000000i64) || (waited > 2000000000i64) || (bells != 1000i64)) { bad = bad + 1i64; }
+    // The other side writes nonsense: then there is nothing, and no room
+    Ring:r = raw ring_of(s);
+    int64[2]:w = [1i64, 2i64];
+    int64[4]:heads = [-1i64, 9223372036854775807i64, 4611686018427387904i64, MANY + 1000i64];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        drop set(s, 0i64, heads[i]);
+        RingState:q = raw ring_state(@r);
+        if ((q.filled != 0i64) || (q.free != 0i64) || (raw ring_put(@r, w[0i64...2i64])) || ((raw ring_take(@r, w[0i64...2i64])) != 0i64)) { bad = bad + 1i64; }
+        i = i + 1i64;
+    }
+    drop set(s, 0i64, raw get(s, 8i64));
+    // More than it holds goes in as a whole or not at all
+    List<int64>:many = raw zeros(129i64);
+    if ((raw ring_put(@r, many[0i64...129i64])) || !(raw ring_put(@r, many[0i64...128i64])) || (raw ring_put(@r, many[0i64...1i64]))) { bad = bad + 1i64; }
+    // The edges of the block
+    int64[4]:outside = [-1i64, 1024i64, 9223372036854775807i64, -9223372036854775807i64];
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        drop set(s, outside[i], 5i64);
+        drop poke(s, outside[i], 5i64);
+        drop put_at(s, outside[i] * (is (i == 1i64) : 8i64 : 1i64), 4i64, 5i64);
+        if (((raw get(s, outside[i])) != 0i64) || ((raw peek(s, outside[i])) != 0i64) || ((raw add(s, outside[i], 1i64)) != 0i64) || ((raw get_at(s, outside[i] * (is (i == 1i64) : 8i64 : 1i64), 8i64)) != 0i64)) { bad = bad + 1i64; }
+        i = i + 1i64;
+    }
+    drop put_at(s, 8189i64, 3i64, 16777215i64);
+    drop put_at(s, 8190i64, 3i64, 0i64);
+    if ((raw get_at(s, 8189i64, 3i64)) != 16777215i64) { bad = bad + 1i64; }
+    // Samples in a word
+    int64[5]:v = [0i64, 1i64, -1i64, 2147483647i64, -2147483648i64];
+    i = 0i64;
+    while (i < 25i64) decreases (25i64 - i) { int64:f = raw frame_of(v[i / 5i64], v[i % 5i64]); if (((raw left_of(f)) != v[i / 5i64]) || ((raw right_of(f)) != v[i % 5i64])) { bad = bad + 1i64; } i = i + 1i64; }
+    drop unshare(s);
+    string:line = `&{bad} &{is (pages > 1000i64) : 1i64 : 0i64}`;
+    discard(raw write_full(STDOUT, string_bytes(line)));
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
